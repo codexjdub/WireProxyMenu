@@ -52,6 +52,18 @@ class WireproxyManager {
     private(set) var pendingRestart = false
     private let maxReconnectDelay: TimeInterval = 30
 
+    /// Session for localhost polls (/readyz, /metrics): no cache, no
+    /// cookies, memory-only — a health probe must never be answered from
+    /// cache, and 24/7 polling must never accumulate cache state or disk
+    /// I/O. One long-lived session so connection reuse is preserved.
+    private static let pollSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.timeoutIntervalForRequest = 5
+        return URLSession(configuration: config)
+    }()
+
     func start() {
         // While a restart waits for the old process to die, launching now
         // could race it for the port — the termination handler will launch.
@@ -342,7 +354,7 @@ class WireproxyManager {
 
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 3
-                guard let (data, response) = try? await URLSession.shared.data(for: request),
+                guard let (data, response) = try? await Self.pollSession.data(for: request),
                       (response as? HTTPURLResponse)?.statusCode == 200,
                       let text = String(data: data, encoding: .utf8) else { continue }
                 guard !Task.isCancelled, case .connected = self.state else { return }
@@ -368,7 +380,7 @@ class WireproxyManager {
         statsTask = Task { [weak self] in
             var request = URLRequest(url: url)
             request.timeoutInterval = 3
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            guard let (data, response) = try? await Self.pollSession.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let text = String(data: data, encoding: .utf8) else { return }
             guard let self, !Task.isCancelled else { return }
@@ -428,7 +440,7 @@ class WireproxyManager {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 5
                 var healthy: Bool?
-                if let (data, response) = try? await URLSession.shared.data(for: request),
+                if let (data, response) = try? await Self.pollSession.data(for: request),
                    let http = response as? HTTPURLResponse {
                     let body = String(data: data, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

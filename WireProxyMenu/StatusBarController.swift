@@ -149,6 +149,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         manager.refreshTunnelStats()
         manager.sampleResourceUsage()
         updateUI()
+        // Defensive: an unbalanced menuWillOpen must not orphan a repeating
+        // timer — the run loop would retain it firing forever.
+        menuUpdateTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.manager.refreshTunnelStats()

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Localhost health/stats polling uses a dedicated cache-free, memory-only
+  URLSession: guarantees zero cache accumulation or disk I/O over long
+  24/7 runs, and a health probe can never be answered from cache
+- Defensive: an unbalanced menuWillOpen can no longer orphan the repeating
+  menu timer
+
 ## [1.3.0] - 2026-07-16
 
 ### Added
