@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-08-02
+
 ### Added
 - "Direct IP" line under Exit IP while connected: the public IP fetched
   deliberately outside the tunnel (bypassing system proxy settings too), so
@@ -161,7 +163,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.4.0
 [1.3.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.3.0
 [1.2.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.2.0
 [1.1.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.1.0
