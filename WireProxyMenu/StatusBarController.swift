@@ -13,6 +13,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var statusMenuItem: NSMenuItem!
     private var proxyMenuItem: NSMenuItem!
     private var exitIPMenuItem: NSMenuItem!
+    private var directIPMenuItem: NSMenuItem!
     private var statsMenuItem: NSMenuItem!
     private var connectMenuItem: NSMenuItem!
     private var checkConnectionMenuItem: NSMenuItem!
@@ -35,6 +36,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var isShowingCopyFeedback = false
     private var restoreExitIPTitleTask: DispatchWorkItem?
     private var isShowingExitIPCopyFeedback = false
+    private var restoreDirectIPTitleTask: DispatchWorkItem?
+    private var isShowingDirectIPCopyFeedback = false
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -96,6 +99,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         exitIPMenuItem.target = self
         exitIPMenuItem.isHidden = true
         menu.addItem(exitIPMenuItem)
+
+        directIPMenuItem = NSMenuItem(title: "", action: #selector(copyDirectIP), keyEquivalent: "")
+        directIPMenuItem.target = self
+        directIPMenuItem.isHidden = true
+        menu.addItem(directIPMenuItem)
 
         statsMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         statsMenuItem.isEnabled = false
@@ -374,6 +382,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Copy Proxy
 
+    @objc private func copyDirectIP() {
+        guard let ip = manager.directIP else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ip, forType: .string)
+
+        restoreDirectIPTitleTask?.cancel()
+        isShowingDirectIPCopyFeedback = true
+        directIPMenuItem.title = "Copied!"
+
+        let task = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.isShowingDirectIPCopyFeedback = false
+            if let title = self.directIPTitle() {
+                self.directIPMenuItem.title = title
+            }
+        }
+        restoreDirectIPTitleTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+    }
+
     @objc private func copyExitIP() {
         guard let ip = manager.exitIP else { return }
         NSPasteboard.general.clearContents()
@@ -421,6 +449,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         restoreExitIPTitleTask?.cancel()
         restoreExitIPTitleTask = nil
         isShowingExitIPCopyFeedback = false
+        restoreDirectIPTitleTask?.cancel()
+        restoreDirectIPTitleTask = nil
+        isShowingDirectIPCopyFeedback = false
     }
 
     // MARK: - UI Updates
@@ -462,6 +493,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             } else {
                 exitIPMenuItem.isHidden = true
             }
+            if let title = directIPTitle() {
+                if !isShowingDirectIPCopyFeedback {
+                    directIPMenuItem.title = title
+                }
+                directIPMenuItem.isHidden = false
+            } else {
+                directIPMenuItem.isHidden = true
+            }
             if let stats = manager.tunnelStats {
                 statsMenuItem.title = statsLine(stats)
                 statsMenuItem.isHidden = false
@@ -480,6 +519,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             updateIcon(connected: false)
             proxyMenuItem.isHidden = true
             exitIPMenuItem.isHidden = true
+            directIPMenuItem.isHidden = true
             statsMenuItem.isHidden = true
             versionMenuItem.title = wireproxyVersionText
 
@@ -495,6 +535,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             updateIcon(connected: false)
             proxyMenuItem.isHidden = true
             exitIPMenuItem.isHidden = true
+            directIPMenuItem.isHidden = true
             statsMenuItem.isHidden = true
             versionMenuItem.title = wireproxyVersionText
         }
@@ -505,6 +546,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         image?.isTemplate = true
         statusItem.button?.image = image
         statusItem.button?.appearsDisabled = !connected
+    }
+
+    /// Flags a direct IP identical to the exit IP: usually means traffic
+    /// isn't leaving through the tunnel. Stated, not alarmed — a WireGuard
+    /// endpoint on your own network legitimately shares your public IP.
+    private func directIPTitle() -> String? {
+        guard let ip = manager.directIP else { return nil }
+        if let exit = manager.exitIP, exit == ip {
+            return "Direct IP: \(ip) · same as exit IP"
+        }
+        return "Direct IP: \(ip)"
     }
 
     /// "Exit IP: 1.2.3.4 · 230ms" — latency is the full request round trip

@@ -35,6 +35,7 @@ class WireproxyManager {
     private(set) var exitIP: String?
     private(set) var exitIPLatencyMs: Int?
     private(set) var exitIPFetching = false
+    private(set) var directIP: String?
     private(set) var tunnelStats: TunnelStats?
     /// True when the tunnel has completed no handshake well after launch —
     /// a near-certain sign of a wrong endpoint/key or blocked UDP.
@@ -44,6 +45,7 @@ class WireproxyManager {
     private var healthPort: UInt16?
     private var healthTask: Task<Void, Never>?
     private var exitIPTask: Task<Void, Never>?
+    private var directIPTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
     private var process: Process?
@@ -244,6 +246,7 @@ class WireproxyManager {
             onStateChange?()
             startHealthPolling()
             startExitIPFetch()
+            startDirectIPFetch()
             startHandshakeWatch()
         } catch {
             proxyAddress = nil
@@ -284,6 +287,9 @@ class WireproxyManager {
         healthTask = nil
         exitIPTask?.cancel()
         exitIPTask = nil
+        directIPTask?.cancel()
+        directIPTask = nil
+        directIP = nil
         statsTask?.cancel()
         statsTask = nil
         handshakeTask?.cancel()
@@ -424,8 +430,9 @@ class WireproxyManager {
         guard case .connected = state else { return }
         startHealthPolling(initialDelayNanos: 0)
         startExitIPFetch(initialDelayNanos: 0)
+        startDirectIPFetch()
         refreshTunnelStats()
-        onStateChange?()  // both probes reset their values to unknown
+        onStateChange?()  // the probes reset their values to unknown
     }
 
     private func startHealthPolling(initialDelayNanos: UInt64 = 5_000_000_000) {
@@ -501,22 +508,54 @@ class WireproxyManager {
         }
     }
 
+    private func startDirectIPFetch() {
+        directIPTask?.cancel()
+        directIP = nil
+        guard case .connected = state else { return }
+        // Only worth showing next to an exit IP to compare against.
+        guard proxyKind == "socks5" || proxyKind == "http" else { return }
+
+        directIPTask = Task { [weak self] in
+            for attempt in 0..<2 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+                guard let self, !Task.isCancelled else { return }
+                guard case .connected = self.state else { return }
+                if let result = await Self.fetchPublicIP(proxyDictionary: [:]) {
+                    guard !Task.isCancelled, case .connected = self.state else { return }
+                    self.directIP = result.ip
+                    self.onStateChange?()
+                    return
+                }
+            }
+        }
+    }
+
     private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int)? {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
+        let proxy: [AnyHashable: Any]
         if socks {
-            config.connectionProxyDictionary = [
+            proxy = [
                 kCFNetworkProxiesSOCKSEnable as String: 1,
                 kCFNetworkProxiesSOCKSProxy as String: host,
                 kCFNetworkProxiesSOCKSPort as String: port,
             ]
         } else {
-            config.connectionProxyDictionary = [
+            proxy = [
                 kCFNetworkProxiesHTTPSEnable as String: 1,
                 kCFNetworkProxiesHTTPSProxy as String: host,
                 kCFNetworkProxiesHTTPSPort as String: port,
             ]
         }
+        return await fetchPublicIP(proxyDictionary: proxy)
+    }
+
+    /// An empty proxyDictionary means "no proxy at all" — used for the
+    /// Direct IP fetch. Passing nil would instead inherit the *system*
+    /// proxy settings, which for this app's users may well point back at
+    /// the tunnel and make the comparison meaningless.
+    private static func fetchPublicIP(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int)? {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.connectionProxyDictionary = proxyDictionary
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 

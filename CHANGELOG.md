@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- "Direct IP" line under Exit IP while connected: the public IP fetched
+  deliberately outside the tunnel (bypassing system proxy settings too), so
+  the two can be compared at a glance. When it matches the exit IP the row
+  says so — usually meaning traffic isn't leaving through the tunnel, though
+  a WireGuard endpoint on your own network shares your public IP legitimately.
+  Click to copy. Note: this fetch contacts api.ipify.org from the real IP
+
 ### Changed
 - Localhost health/stats polling uses a dedicated cache-free, memory-only
   URLSession: guarantees zero cache accumulation or disk I/O over long
