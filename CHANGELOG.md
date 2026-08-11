@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- The remove-profile confirmation had Cancel on the right and left Return
+  bound to nothing; it now follows the macOS convention — Remove rightmost
+  with Return and destructive styling, Cancel with Escape
+- The Direct IP fetch is deliberately unproxied by disabling each proxy type
+  by name, rather than relying on how an empty proxy dictionary is
+  interpreted
+- Adding a `BindAddress` and a `[Resolve]` section in one repair now commits
+  as a single write, so a failure can't leave the file half-updated
+- At most one warning dialog per config load; the other offers itself on the
+  next load instead of stacking at launch
+
+### Added
+- The Direct IP line shows "checking…" while its fetch is in flight, matching
+  the Exit IP line
+
 ## [1.6.0] - 2026-08-10
 
 ### Fixed

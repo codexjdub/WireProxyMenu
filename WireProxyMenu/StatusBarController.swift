@@ -207,8 +207,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // The private key lives in the referenced original when this is a
         // companion config; that's the file whose permissions matter.
         let sensitiveFile = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
-        warnIfConfigPermissive(sensitiveFile)
-        warnIfIPv6Unroutable(url)
+        // At most one modal per config load — the other offers itself next
+        // time rather than stacking dialogs on a launch the user didn't ask
+        // for. Permissions go first: a leaked private key outranks routing.
+        if !warnIfConfigPermissive(sensitiveFile) {
+            warnIfIPv6Unroutable(url)
+        }
         manager.configURL = url
         // Keep the label look (secondary color) even though the row is
         // clickable — it reveals the config in Finder.
@@ -366,11 +370,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         alert.informativeText = info
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Cancel")
+        // Conventional order: the action is rightmost with Return, Cancel to
+        // its left with Escape. Reversing them leaves Return bound to nothing.
         alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
         activate()
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        UserDefaults.standard.removeObject(forKey: "lastConfigPath")
         forgetConfig(path)
 
         if let next = savedProfiles().first {
@@ -531,6 +539,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 if !isShowingDirectIPCopyFeedback {
                     directIPMenuItem.title = title
                 }
+                directIPMenuItem.isHidden = false
+            } else if manager.directIPFetching {
+                directIPMenuItem.title = "Direct IP: checking…"
                 directIPMenuItem.isHidden = false
             } else {
                 directIPMenuItem.isHidden = true
@@ -796,28 +807,29 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         portField.stringValue = String(manager.availablePort(preferring: 1080))
         portField.placeholderString = "Port (1–65535)"
 
-        let preferIPv4Box = NSButton(
-            checkboxWithTitle: "Prefer IPv4 when looking up website names (recommended)",
-            target: nil, action: nil
-        )
-        preferIPv4Box.state = .on
-        // Let the control measure its own label; a fixed width clips it.
-        preferIPv4Box.sizeToFit()
-
+        var preferIPv4Box: NSButton?
         if ulaDetected {
+            let box = NSButton(
+                checkboxWithTitle: "Prefer IPv4 when looking up website names (recommended)",
+                target: nil, action: nil
+            )
+            box.state = .on
+            // Let the control measure its own label; a fixed width clips it.
+            box.sizeToFit()
+
             let gap: CGFloat = 8
-            let boxHeight = preferIPv4Box.frame.height
-            preferIPv4Box.setFrameOrigin(NSPoint(x: 0, y: 0))
-            portField.setFrameOrigin(NSPoint(x: 0, y: boxHeight + gap))
+            box.setFrameOrigin(NSPoint(x: 0, y: 0))
+            portField.setFrameOrigin(NSPoint(x: 0, y: box.frame.height + gap))
 
             let container = NSView(frame: NSRect(
                 x: 0, y: 0,
-                width: max(portField.frame.width, preferIPv4Box.frame.width),
-                height: boxHeight + gap + portField.frame.height
+                width: max(portField.frame.width, box.frame.width),
+                height: box.frame.height + gap + portField.frame.height
             ))
             container.addSubview(portField)
-            container.addSubview(preferIPv4Box)
+            container.addSubview(box)
             alert.accessoryView = container
+            preferIPv4Box = box
         } else {
             alert.accessoryView = portField
         }
@@ -844,7 +856,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return nil
         }
 
-        let preferIPv4 = ulaDetected && preferIPv4Box.state == .on
+        let preferIPv4 = preferIPv4Box?.state == .on
 
         if useCompanion {
             return createCompanion(for: url, port: port, preferIPv4: preferIPv4)
@@ -853,9 +865,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let bindLine = "BindAddress = 127.0.0.1:\(port)"
         let resolve = preferIPv4 ? Self.resolveBlock : ""
         if let existingSection {
-            guard insertLine(bindLine, afterSectionHeader: existingSection, in: url) else { return nil }
-            if !resolve.isEmpty, !appendToConfig(resolve, at: url) { return nil }
-            return url
+            // Both edits land in one write so a failure can't leave the
+            // BindAddress written but the [Resolve] section missing.
+            guard var updated = insertingLine(bindLine, afterSectionHeader: existingSection, in: url) else {
+                return nil
+            }
+            if !resolve.isEmpty {
+                if !updated.hasSuffix("\n") { updated += "\n" }
+                updated += resolve
+            }
+            return writeConfig(updated, to: url) ? url : nil
         } else {
             return appendToConfig("\n[Socks5]\n\(bindLine)\n" + resolve, at: url) ? url : nil
         }
@@ -871,10 +890,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return writeConfig(content, to: url)
     }
 
-    private func insertLine(_ line: String, afterSectionHeader section: String, in url: URL) -> Bool {
+    /// The file's contents with `line` inserted after the section header, or
+    /// nil if that section isn't present. Deliberately doesn't write, so a
+    /// caller making several edits can commit them in one atomic write.
+    private func insertingLine(_ line: String, afterSectionHeader section: String, in url: URL) -> String? {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else {
             showAlert("Could not read \(url.lastPathComponent).")
-            return false
+            return nil
         }
         var lines = content.components(separatedBy: "\n")
         for (index, rawLine) in lines.enumerated() {
@@ -885,11 +907,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             stripped = stripped.trimmingCharacters(in: .whitespaces).lowercased()
             if stripped == "[\(section)]" {
                 lines.insert(line, at: index + 1)
-                return writeConfig(lines.joined(separator: "\n"), to: url)
+                return lines.joined(separator: "\n")
             }
         }
         showAlert("Could not find the [\(section.capitalized)] section in \(url.lastPathComponent).")
-        return false
+        return nil
     }
 
     private func writeConfig(_ content: String, to url: URL) -> Bool {
@@ -1126,15 +1148,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     /// Configs contain WireGuard private keys; offer to lock down files that
     /// other users on the machine can read. "Ignore" is remembered per path.
-    private func warnIfConfigPermissive(_ url: URL) {
+    /// Returns true when a dialog was presented, so callers can avoid
+    /// stacking a second modal on the same config load.
+    @discardableResult
+    private func warnIfConfigPermissive(_ url: URL) -> Bool {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let perms = attrs[.posixPermissions] as? NSNumber else { return }
+              let perms = attrs[.posixPermissions] as? NSNumber else { return false }
         let mode = perms.uint16Value
-        guard mode & 0o077 != 0 else { return }  // group/other already have no access
+        guard mode & 0o077 != 0 else { return false }  // group/other already have no access
 
         let ignoredKey = "permissionWarningIgnored"
         let ignored = UserDefaults.standard.stringArray(forKey: ignoredKey) ?? []
-        guard !ignored.contains(url.path) else { return }
+        guard !ignored.contains(url.path) else { return false }
 
         let alert = NSAlert()
         alert.messageText = "Config Readable by Other Users"
@@ -1146,7 +1171,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         guard alert.runModal() == .alertFirstButtonReturn else {
             UserDefaults.standard.set(ignored + [url.path], forKey: ignoredKey)
-            return
+            return true
         }
 
         do {
@@ -1157,6 +1182,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } catch {
             showAlert("Could not change permissions: \(error.localizedDescription)")
         }
+        return true
     }
 
     private func configIssue(at url: URL) -> ConfigIssue? {

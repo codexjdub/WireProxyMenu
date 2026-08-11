@@ -36,6 +36,7 @@ class WireproxyManager {
     private(set) var exitIPLatencyMs: Int?
     private(set) var exitIPFetching = false
     private(set) var directIP: String?
+    private(set) var directIPFetching = false
     private(set) var tunnelStats: TunnelStats?
     /// True when the tunnel has completed no handshake well after launch —
     /// a near-certain sign of a wrong endpoint/key or blocked UDP.
@@ -290,6 +291,7 @@ class WireproxyManager {
         directIPTask?.cancel()
         directIPTask = nil
         directIP = nil
+        directIPFetching = false
         statsTask?.cancel()
         statsTask = nil
         handshakeTask?.cancel()
@@ -511,22 +513,28 @@ class WireproxyManager {
     private func startDirectIPFetch() {
         directIPTask?.cancel()
         directIP = nil
+        directIPFetching = false
         guard case .connected = state else { return }
         // Only worth showing next to an exit IP to compare against.
         guard proxyKind == "socks5" || proxyKind == "http" else { return }
 
+        directIPFetching = true
         directIPTask = Task { [weak self] in
             for attempt in 0..<2 {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
                 guard let self, !Task.isCancelled else { return }
                 guard case .connected = self.state else { return }
-                if let result = await Self.fetchPublicIP(proxyDictionary: [:]) {
+                if let result = await Self.fetchPublicIP(proxyDictionary: Self.noProxyDictionary) {
                     guard !Task.isCancelled, case .connected = self.state else { return }
                     self.directIP = result.ip
+                    self.directIPFetching = false
                     self.onStateChange?()
                     return
                 }
             }
+            guard let self, !Task.isCancelled else { return }
+            self.directIPFetching = false
+            self.onStateChange?()
         }
     }
 
@@ -548,10 +556,18 @@ class WireproxyManager {
         return await fetchPublicIP(proxyDictionary: proxy)
     }
 
-    /// An empty proxyDictionary means "no proxy at all" — used for the
-    /// Direct IP fetch. Passing nil would instead inherit the *system*
-    /// proxy settings, which for this app's users may well point back at
-    /// the tunnel and make the comparison meaningless.
+    /// Every proxy type explicitly disabled, rather than relying on how an
+    /// empty dictionary is interpreted. nil would inherit the *system* proxy
+    /// settings, which for this app's users may well point back at the
+    /// tunnel and invert the Direct IP comparison.
+    private static let noProxyDictionary: [AnyHashable: Any] = [
+        kCFNetworkProxiesHTTPEnable as String: 0,
+        kCFNetworkProxiesHTTPSEnable as String: 0,
+        kCFNetworkProxiesSOCKSEnable as String: 0,
+        kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+    ]
+
+    /// Pass `noProxyDictionary` for a deliberately unproxied fetch.
     private static func fetchPublicIP(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int)? {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
