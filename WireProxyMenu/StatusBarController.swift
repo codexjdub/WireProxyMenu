@@ -208,6 +208,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // companion config; that's the file whose permissions matter.
         let sensitiveFile = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
         warnIfConfigPermissive(sensitiveFile)
+        warnIfIPv6Unroutable(url)
         manager.configURL = url
         // Keep the label look (secondary color) even though the row is
         // clickable — it reveals the config in Finder.
@@ -749,11 +750,34 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         alert.alertStyle = .informational
 
-        let portField = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        // A ULA IPv6 address means the tunnel's v6 can't reach the internet,
+        // so offer the [Resolve] section alongside the proxy fix — it lands
+        // in whichever file the user picks below.
+        let ulaDetected = interfaceULAv6Address(at: url) != nil
+        if ulaDetected {
+            alert.informativeText += "\n\nAlso, this tunnel's IPv6 address is private — the IPv6 equivalent of 192.168.x.x — so it can't reach the internet. If an app later asks the proxy to look up website names, some sites won't load. Leaving “Prefer IPv4” checked avoids that."
+        }
+
+        let portField = NSTextField(frame: NSRect(x: 0, y: ulaDetected ? 30 : 0, width: 220, height: 24))
         // Suggest 1080 only if it's actually free right now.
         portField.stringValue = String(manager.availablePort(preferring: 1080))
         portField.placeholderString = "Port (1–65535)"
-        alert.accessoryView = portField
+
+        let preferIPv4Box = NSButton(
+            checkboxWithTitle: "Prefer IPv4 when looking up website names (recommended)",
+            target: nil, action: nil
+        )
+        preferIPv4Box.state = .on
+        preferIPv4Box.frame = NSRect(x: 0, y: 0, width: 360, height: 22)
+
+        if ulaDetected {
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 54))
+            container.addSubview(portField)
+            container.addSubview(preferIPv4Box)
+            alert.accessoryView = container
+        } else {
+            alert.accessoryView = portField
+        }
 
         alert.addButton(withTitle: "Add to This File")
         if offerCompanion {
@@ -773,15 +797,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return nil
         }
 
+        let preferIPv4 = ulaDetected && preferIPv4Box.state == .on
+
         if useCompanion {
-            return createCompanion(for: url, port: port)
+            return createCompanion(for: url, port: port, preferIPv4: preferIPv4)
         }
 
         let bindLine = "BindAddress = 127.0.0.1:\(port)"
+        let resolve = preferIPv4 ? Self.resolveBlock : ""
         if let existingSection {
-            return insertLine(bindLine, afterSectionHeader: existingSection, in: url) ? url : nil
+            guard insertLine(bindLine, afterSectionHeader: existingSection, in: url) else { return nil }
+            if !resolve.isEmpty, !appendToConfig(resolve, at: url) { return nil }
+            return url
         } else {
-            return appendToConfig("\n[Socks5]\n\(bindLine)\n", at: url) ? url : nil
+            return appendToConfig("\n[Socks5]\n\(bindLine)\n" + resolve, at: url) ? url : nil
         }
     }
 
@@ -838,6 +867,60 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // include, and adds the proxy section. Companions contain no secrets.
     // Invariant: a companion exists only while a profile points at it.
 
+    /// wireproxy reads [Resolve] only from the file passed to -c, never from
+    /// a WGConfig-referenced file.
+    private static let resolveBlock = """
+
+    # Prefer IPv4 when wireproxy resolves hostnames itself (SOCKS5 remote DNS).
+    # This tunnel's IPv6 is a private ULA with no route to the internet.
+    [Resolve]
+    ResolveStrategy = ipv4
+
+    """
+
+    /// The tunnel's own IPv6 address when it's a ULA (fc00::/7) — private and
+    /// unroutable, so AAAA answers picked by wireproxy's default "auto"
+    /// resolve strategy can never be reached. nil when there is no such
+    /// address. Returned rather than a Bool so dialogs can show it.
+    private func interfaceULAv6Address(at url: URL) -> String? {
+        let wgURL = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
+        guard let content = try? String(contentsOf: wgURL, encoding: .utf8) else { return nil }
+
+        var currentSection = ""
+        for rawLine in content.components(separatedBy: .newlines) {
+            var line = rawLine
+            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
+                line = String(line[..<comment])
+            }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                currentSection = String(line.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                continue
+            }
+            guard currentSection == "interface", let eq = line.firstIndex(of: "=") else { continue }
+            guard String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased() == "address" else { continue }
+
+            for part in String(line[line.index(after: eq)...]).split(separator: ",") {
+                let addr = part.split(separator: "/").first.map(String.init)?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                var v6 = in6_addr()
+                guard inet_pton(AF_INET6, addr, &v6) == 1 else { continue }
+                let firstByte = withUnsafeBytes(of: &v6) { $0[0] }
+                if firstByte & 0xFE == 0xFC { return addr }
+            }
+        }
+        return nil
+    }
+
+    private func hasResolveSection(at url: URL) -> Bool {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return sectionKeys(of: content)["resolve"] != nil
+    }
+
     private var companionDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WireProxyMenu", isDirectory: true)
@@ -887,17 +970,58 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return candidate
     }
 
-    private func createCompanion(for original: URL, port: UInt16) -> URL? {
+    private func createCompanion(for original: URL, port: UInt16, preferIPv4: Bool) -> URL? {
         do {
             try FileManager.default.createDirectory(at: companionDirectory, withIntermediateDirectories: true)
             let companion = companionURL(for: original)
-            let content = "WGConfig = \(original.path)\n\n[Socks5]\nBindAddress = 127.0.0.1:\(port)\n"
+
+            var content = "WGConfig = \(original.path)\n\n[Socks5]\nBindAddress = 127.0.0.1:\(port)\n"
+            if preferIPv4 { content += Self.resolveBlock }
+
+            // Regenerating must not silently discard sections a user added by
+            // hand to an existing companion.
+            var generated: Set<String> = ["socks5", "http", "sni"]
+            if preferIPv4 { generated.insert("resolve") }
+            content += preservedSections(from: companion, excluding: generated)
+
             try content.write(to: companion, atomically: true, encoding: .utf8)
             return companion
         } catch {
             showAlert("Could not create companion config: \(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// Section blocks (with their comments) from an existing companion that
+    /// this app doesn't generate itself — e.g. a hand-added [Resolve].
+    private func preservedSections(from url: URL, excluding excluded: Set<String>) -> String {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+
+        var kept: [String] = []
+        var pending: [String] = []   // comments/blanks that may precede a kept header
+        var keeping = false
+
+        for rawLine in content.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+                let name = String(trimmed.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                keeping = !excluded.contains(name)
+                if keeping {
+                    kept.append(contentsOf: pending)
+                    kept.append(rawLine)
+                }
+                pending = []
+            } else if keeping {
+                kept.append(rawLine)
+            } else if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                pending.append(rawLine)
+            }
+        }
+
+        let text = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "" : "\n" + text + "\n"
     }
 
     private func deleteCompanionIfOwned(_ path: String) {
@@ -916,6 +1040,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         for file in files where !referenced.contains(file.standardizedFileURL.path) {
             try? FileManager.default.removeItem(at: file)
         }
+    }
+
+    /// A tunnel whose only IPv6 is a ULA can't reach v6 hosts, but wireproxy's
+    /// default resolve strategy still prefers AAAA answers — every dual-stack
+    /// site then fails under proxy-side DNS. Offer the [Resolve] fix, writing
+    /// only to the file wireproxy actually reads.
+    private func warnIfIPv6Unroutable(_ runURL: URL) {
+        guard let ulaAddress = interfaceULAv6Address(at: runURL),
+              !hasResolveSection(at: runURL) else { return }
+
+        let ignoredKey = "resolveWarningIgnored"
+        let ignored = UserDefaults.standard.stringArray(forKey: ignoredKey) ?? []
+        guard !ignored.contains(runURL.path) else { return }
+
+        let alert = NSAlert()
+        alert.messageText = "Some Websites May Not Load Through This Tunnel"
+        var info = "This tunnel's IPv6 address (\(ulaAddress)) is private — the IPv6 equivalent of 192.168.x.x — so it can't reach the internet.\n\n"
+            + "When an app asks the proxy to look up website names itself (SOCKS5 remote DNS, such as Firefox's “Proxy DNS requests”), wireproxy may return an IPv6 address that goes nowhere and the site won't load. Sites without IPv6 keep working, which makes the failures look random.\n\n"
+            + "Adding a [Resolve] section tells wireproxy to prefer IPv4. IPv6-only sites are still tried as a fallback."
+        if isCompanion(runURL) {
+            info += "\n\nThe section is written to WireProxyMenu's companion file — your WireGuard config is not modified."
+        } else {
+            info += "\n\nThe section is added to \(runURL.lastPathComponent), the config this profile runs."
+        }
+        alert.informativeText = info
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Add [Resolve] Section")
+        alert.addButton(withTitle: "Ignore")
+        activate()
+
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            UserDefaults.standard.set(ignored + [runURL.path], forKey: ignoredKey)
+            return
+        }
+        _ = appendToConfig(Self.resolveBlock, at: runURL)
     }
 
     /// Configs contain WireGuard private keys; offer to lock down files that

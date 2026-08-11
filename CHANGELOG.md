@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Detects tunnels whose only IPv6 address is a private ULA (`fc00::/7`), which
+  can't reach the internet: wireproxy's default resolve strategy prefers AAAA
+  answers, so every dual-stack site fails whenever an app uses proxy-side DNS
+  (e.g. Firefox's "Proxy DNS requests"). The proxy-fix dialog gains a "Prefer
+  IPv4 when resolving hostnames" checkbox that writes a `[Resolve]` section
+  into whichever file you chose, and configs already set up get a one-time
+  offer to add it — always naming the file it writes to, and never touching
+  your WireGuard config when a companion is in use
+- Regenerating a companion now preserves sections added by hand (such as a
+  `[Resolve]` block) instead of overwriting them
+
 ## [1.4.0] - 2026-08-02
 
 ### Added
