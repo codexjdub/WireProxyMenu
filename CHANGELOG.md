@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-08-10
+
+### Fixed
+- The "Prefer IPv4" checkbox label was clipped by a hardcoded width, cutting
+  off "(recommended)"; the control now sizes itself
+
 ### Changed
 - "Keep File Untouched" is now the default button in the proxy-fix dialog, so
   pressing Return leaves the user's WireGuard config alone
@@ -187,7 +193,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.0
 [1.5.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.5.0
 [1.4.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.4.0
 [1.3.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.3.0
