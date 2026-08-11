@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- "Keep File Untouched" is now the default button in the proxy-fix dialog, so
+  pressing Return leaves the user's WireGuard config alone
+
 ## [1.5.0] - 2026-08-10
 
 ### Added

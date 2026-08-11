@@ -758,7 +758,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             alert.informativeText += "\n\nAlso, this tunnel's IPv6 address is private — the IPv6 equivalent of 192.168.x.x — so it can't reach the internet. If an app later asks the proxy to look up website names, some sites won't load. Leaving “Prefer IPv4” checked avoids that."
         }
 
-        let portField = NSTextField(frame: NSRect(x: 0, y: ulaDetected ? 30 : 0, width: 220, height: 24))
+        let portField = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
         // Suggest 1080 only if it's actually free right now.
         portField.stringValue = String(manager.availablePort(preferring: 1080))
         portField.placeholderString = "Port (1–65535)"
@@ -768,10 +768,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             target: nil, action: nil
         )
         preferIPv4Box.state = .on
-        preferIPv4Box.frame = NSRect(x: 0, y: 0, width: 360, height: 22)
+        // Let the control measure its own label; a fixed width clips it.
+        preferIPv4Box.sizeToFit()
 
         if ulaDetected {
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 54))
+            let gap: CGFloat = 8
+            let boxHeight = preferIPv4Box.frame.height
+            preferIPv4Box.setFrameOrigin(NSPoint(x: 0, y: 0))
+            portField.setFrameOrigin(NSPoint(x: 0, y: boxHeight + gap))
+
+            let container = NSView(frame: NSRect(
+                x: 0, y: 0,
+                width: max(portField.frame.width, preferIPv4Box.frame.width),
+                height: boxHeight + gap + portField.frame.height
+            ))
             container.addSubview(portField)
             container.addSubview(preferIPv4Box)
             alert.accessoryView = container
@@ -779,17 +789,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             alert.accessoryView = portField
         }
 
-        alert.addButton(withTitle: "Add to This File")
+        // First button added is the default (rightmost, Return-activated), so
+        // the option that leaves the user's config alone goes first.
         if offerCompanion {
             alert.addButton(withTitle: "Keep File Untouched")
         }
+        alert.addButton(withTitle: "Add to This File")
         alert.addButton(withTitle: "Cancel")
         activate()
         alert.window.initialFirstResponder = portField
         let response = alert.runModal()
 
-        let addInPlace = response == .alertFirstButtonReturn
-        let useCompanion = offerCompanion && response == .alertSecondButtonReturn
+        let useCompanion = offerCompanion && response == .alertFirstButtonReturn
+        let addInPlace = offerCompanion
+            ? response == .alertSecondButtonReturn
+            : response == .alertFirstButtonReturn
         guard addInPlace || useCompanion else { return nil }
 
         guard let port = UInt16(portField.stringValue.trimmingCharacters(in: .whitespaces)), port > 0 else {
