@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-08-10
+
 ### Fixed
 - The remove-profile confirmation had Cancel on the right and left Return
   bound to nothing; it now follows the macOS convention — Remove rightmost
@@ -209,7 +211,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.1
 [1.6.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.0
 [1.5.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.5.0
 [1.4.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.4.0
