@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - "Keep File Untouched" is now the default button in the proxy-fix dialog, so
   pressing Return leaves the user's WireGuard config alone
+- Removing a profile now forgets everything about that config — including
+  warnings you had dismissed for it, which previously survived and silently
+  applied again if the same file was re-added. Removing and re-adding a config
+  is therefore a complete reset
+- Removing a profile asks first, stating whether a companion file will be
+  deleted and making clear the WireGuard config itself is never touched
 
 ## [1.5.0] - 2026-08-10
 

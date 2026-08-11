@@ -233,8 +233,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // launch — clean up both, like profile selection does.
         if let ref = referencedConfigPath(of: url), !FileManager.default.fileExists(atPath: ref) {
             showAlert("Original WireGuard config not found:\n\(ref)")
-            removeProfileEntry(path)
-            deleteCompanionIfOwned(path)
+            forgetConfig(path)
             UserDefaults.standard.removeObject(forKey: "lastConfigPath")
             return
         }
@@ -301,15 +300,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         guard FileManager.default.fileExists(atPath: path) else {
             showAlert("Config file not found:\n\(url.lastPathComponent)")
-            removeProfileEntry(path)
+            forgetConfig(path)
             return
         }
 
         // A companion whose original vanished is unusable — clean up both.
         if let ref = referencedConfigPath(of: url), !FileManager.default.fileExists(atPath: ref) {
             showAlert("Original WireGuard config not found:\n\(ref)")
-            removeProfileEntry(path)
-            deleteCompanionIfOwned(path)
+            forgetConfig(path)
             return
         }
 
@@ -333,13 +331,49 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshProfilesMenu()
     }
 
+    /// Forget everything persisted about a config: its profile entry, any
+    /// warnings dismissed for it, and the companion file if the app made one.
+    /// Never touches a config the user supplied.
+    private func forgetConfig(_ path: String) {
+        // Resolve the reference before deleting anything — the permissions
+        // warning is keyed by the file holding the private key, which is the
+        // referenced original when this is a companion.
+        var keyed: Set<String> = [path]
+        if let ref = referencedConfigPath(of: URL(fileURLWithPath: path)) {
+            keyed.insert(ref)
+        }
+
+        for key in ["permissionWarningIgnored", "resolveWarningIgnored"] {
+            let ignored = UserDefaults.standard.stringArray(forKey: key) ?? []
+            UserDefaults.standard.set(ignored.filter { !keyed.contains($0) }, forKey: key)
+        }
+
+        deleteCompanionIfOwned(path)
+        removeProfileEntry(path)
+    }
+
     @objc private func removeActiveProfile() {
         guard let path = UserDefaults.standard.string(forKey: "lastConfigPath") else { return }
-        var profiles = savedProfiles()
-        profiles.removeAll { $0 == path }
-        UserDefaults.standard.set(profiles, forKey: "configProfiles")
+        let url = URL(fileURLWithPath: path)
 
-        if let next = profiles.first {
+        let alert = NSAlert()
+        alert.messageText = "Remove “\(url.lastPathComponent)”?"
+        var info = "WireProxyMenu will forget this profile, along with any warnings you dismissed for it."
+        if isCompanion(url) {
+            info += "\n\nIts companion file is deleted. Your WireGuard config is not touched."
+        } else {
+            info += "\n\nThe config file itself is not deleted."
+        }
+        alert.informativeText = info
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Remove")
+        activate()
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        forgetConfig(path)
+
+        if let next = savedProfiles().first {
             let wasRunning: Bool
             switch manager.state {
             case .connected, .reconnecting: wasRunning = true
@@ -356,7 +390,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             UserDefaults.standard.removeObject(forKey: "lastConfigPath")
             refreshProfilesMenu()
         }
-        deleteCompanionIfOwned(path)
     }
 
     // MARK: - Connection
