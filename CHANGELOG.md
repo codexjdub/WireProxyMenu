@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-08-10
+
 ### Added
 - Detects tunnels whose only IPv6 address is a private ULA (`fc00::/7`), which
   can't reach the internet: wireproxy's default resolve strategy prefers AAAA
@@ -175,7 +177,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.5.0
 [1.4.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.4.0
 [1.3.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.3.0
 [1.2.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.2.0
