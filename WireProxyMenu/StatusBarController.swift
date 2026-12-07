@@ -664,7 +664,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func fetchWireproxyVersion() {
         guard let binaryURL = Bundle.main.url(forAuxiliaryExecutable: "wireproxy") else { return }
-        DispatchQueue.global(qos: .background).async {
+        DispatchQueue.global(qos: .background).async { [weak self] in
             let proc = Process()
             proc.executableURL = binaryURL
             proc.arguments = ["--version"]
