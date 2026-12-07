@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- About 4–5 MB less memory: the app no longer loads SwiftUI, which it used
+  only to host an empty Settings scene. A hidden Edit menu keeps ⌘C/⌘V/⌘A
+  working in dialog text fields
+- Built in the Swift 6 language mode, so the compiler enforces data-race
+  safety
+
+### Fixed
+- Each launch ran a second, redundant round of connection probes about two
+  seconds in, because the network monitor's initial report was treated as
+  a network change
+- Removing the active profile switched to the next saved profile without
+  checking it; it now picks the next one that still exists and runs the
+  same checks as selecting it from the menu
+- The README's build instructions pointed at a Homebrew formula that
+  doesn't exist; they now use the wireproxy release download or `go install`
+
+### Added
+- README screenshot of the menu (synthetic, with documentation-range IPs)
+
 ## [1.6.2] - 2026-12-06
 
 ### Changed

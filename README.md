@@ -4,16 +4,26 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 
 > **wireproxy** ([github.com/windtf/wireproxy](https://github.com/windtf/wireproxy)) is an open-source tool that exposes a WireGuard tunnel as a local SOCKS5/HTTP proxy without requiring root or a system-level VPN. WireProxyMenu is a Mac GUI wrapper around it.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+    <img src="docs/screenshot-light.png" width="414" alt="The WireProxyMenu menu while connected: status and uptime, proxy address, exit IP with latency, direct IP, handshake and traffic stats, config and profile controls, and wireproxy's CPU and memory use">
+  </picture>
+</p>
+
 ## Features
 
 - Connect/disconnect wireproxy from the menu bar
-- Auto-connects on launch using the last config
+- Auto-connects on launch using the last config, and auto-reconnects if wireproxy exits unexpectedly
 - Multiple config profiles
-- Auto-reconnects if wireproxy exits unexpectedly
-- Shows proxy address and connection time
-- Shows your exit IP, fetched through the tunnel itself
-- Monitors tunnel health and flags a dead tunnel (see [Tunnel health](#tunnel-health))
-- Validates config before connecting, and warns if the file is readable by other users
+- Shows the proxy address and connection time
+- Shows your exit IP — fetched through the tunnel itself, with latency — next to your direct IP, so traffic leaking outside the tunnel is obvious at a glance
+- Live tunnel stats while the menu is open: last handshake, traffic in and out, and wireproxy's CPU and memory use
+- Flags a dead tunnel, or one that never completed a handshake (see [Tunnel health](#tunnel-health))
+- Re-checks the connection after waking from sleep and on network changes
+- Adds the proxy section to plain WireGuard configs for you — in the file, or in a companion file that leaves your config untouched (see [Config format](#config-format))
+- Detects tunnels whose private IPv6 address breaks some sites under proxy-side DNS, and offers the fix
+- Validates configs before connecting, and warns if one is readable by other users
 - Detects port conflicts with a one-click fix
 
 ## Download
@@ -38,12 +48,18 @@ open WireProxyMenu.app
 
 **1. Get the wireproxy binary**
 
+Download `wireproxy_darwin_arm64.tar.gz` from the [wireproxy releases page](https://github.com/windtf/wireproxy/releases) and extract it into the `WireProxyMenu/` folder:
+
 ```bash
-brew install wireproxy
-cp $(which wireproxy) WireProxyMenu/wireproxy
+tar -xzf ~/Downloads/wireproxy_darwin_arm64.tar.gz -C WireProxyMenu wireproxy
 ```
 
-Or download the `darwin_arm64` binary from the [wireproxy releases page](https://github.com/windtf/wireproxy/releases), rename it to `wireproxy`, and place it in the `WireProxyMenu/` folder.
+Or build it with Go:
+
+```bash
+go install github.com/windtf/wireproxy/cmd/wireproxy@v1.1.3
+cp "$(go env GOPATH)/bin/wireproxy" WireProxyMenu/wireproxy
+```
 
 **2. Build**
 
@@ -85,10 +101,6 @@ CheckAliveInterval = 30
 
 wireproxy will ping that address through the tunnel, and the app polls the result every 30 seconds. If the pings go stale, the menu shows **Connected (tunnel down)** and the menu bar icon dims. Without `CheckAlive`, health is unknown and the app stays quiet rather than guessing.
 
-## Credits
-
-Built with [Claude](https://claude.ai)
-
 ## Config format
 
 Your `.conf` file must be a valid WireGuard config with a wireproxy proxy section. If you load a plain WireGuard config (e.g. one exported by your VPN provider), the app offers to add the `[Socks5]` section for you — pick a port and choose where it goes:
@@ -112,3 +124,7 @@ AllowedIPs = 0.0.0.0/0
 [Socks5]
 BindAddress = 127.0.0.1:1080
 ```
+
+## Credits
+
+Built with [Claude](https://claude.ai)
