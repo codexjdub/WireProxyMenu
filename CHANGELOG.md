@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Release builds are signed with a self-signed `codexjdub` certificate
+  instead of ad-hoc, so macOS recognizes each update as the same app and
+  privacy permissions (such as access to a config in iCloud Drive) no longer
+  reset with every build; expect one last prompt when updating from 1.6.1.
+  Downloads still need the `xattr -cr` step, since the app isn't notarized.
+  `build.sh` falls back to ad-hoc when the certificate isn't in the keychain,
+  and `SIGN_IDENTITY` overrides it
+
 ## [1.6.1] - 2026-08-10
 
 ### Fixed

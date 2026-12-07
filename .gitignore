@@ -2,5 +2,6 @@ build/
 WireProxyMenu/wireproxy
 WireProxyMenu.zip
 .claude/
-CLAUDE.md
+AGENTS.md
+TODO.md
 .DS_Store

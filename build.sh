@@ -57,10 +57,22 @@ sed \
   -e 's/$(DEVELOPMENT_LANGUAGE)/en/g' \
   "$SRC_DIR/Info.plist" > "$CONTENTS_DIR/Info.plist"
 
-echo "→ Ad-hoc signing..."
+# Sign with the maintainer's self-signed identity when available (stable
+# identity across builds); fall back to ad-hoc so anyone can build from source.
+# The identity list is captured first: piping into grep -q under pipefail
+# could SIGPIPE `security` and wrongly fall back.
+SIGN_IDENTITY="${SIGN_IDENTITY:-codexjdub}"
+identities="$(security find-identity -v -p codesigning)"
+grep -qF "\"$SIGN_IDENTITY\"" <<<"$identities" || SIGN_IDENTITY="-"
+
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "→ Ad-hoc signing..."
+else
+  echo "→ Signing as \"$SIGN_IDENTITY\"..."
+fi
 # Sign inside-out (nested binary first) instead of deprecated --deep
-codesign --force --sign - "$MACOS_DIR/wireproxy"
-codesign --force --sign - \
+codesign --force --sign "$SIGN_IDENTITY" "$MACOS_DIR/wireproxy"
+codesign --force --sign "$SIGN_IDENTITY" \
   --entitlements "$SRC_DIR/WireProxyMenu.entitlements" \
   "$APP_DIR"
 

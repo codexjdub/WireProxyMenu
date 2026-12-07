@@ -26,7 +26,7 @@ xattr -cr WireProxyMenu.app
 open WireProxyMenu.app
 ```
 
-> The `xattr` step is required because the app is ad-hoc signed. macOS will block it otherwise.
+> The `xattr` step is required because the app is self-signed, not notarized by Apple. macOS will block it otherwise.
 
 ## Requirements
 
