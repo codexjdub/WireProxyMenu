@@ -23,12 +23,14 @@ struct ResourceUsage {
 class WireproxyManager {
     var configURL: URL?
     var onStateChange: (() -> Void)?
-    var onFatalError: ((String) -> Void)?
+    var onFatalError: ((_ title: String, _ message: String) -> Void)?
     var onPortConflict: ((String) -> Void)?  // passes the conflicting address
 
     private(set) var proxyAddress: String?
     private(set) var proxyKind: String?  // "socks5" | "http" | "sni"
     private(set) var state: ManagerState = .disconnected
+    /// When the pending reconnect attempt launches (for the menu's countdown).
+    private(set) var reconnectAt: Date?
     /// nil = unknown (config has no CheckAlive, or not yet polled);
     /// false = wireproxy's /readyz reports the tunnel's pings are stale.
     private(set) var tunnelHealthy: Bool?
@@ -80,6 +82,7 @@ class WireproxyManager {
         pendingRestart = false
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectAt = nil
         stopProbes()
         terminateProcess()
         proxyAddress = nil
@@ -93,6 +96,7 @@ class WireproxyManager {
     func restart() {
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectAt = nil
 
         guard let proc = process else {
             // Disconnected, or waiting out a reconnect delay — nothing holds
@@ -141,12 +145,13 @@ class WireproxyManager {
     }
 
     private func launchProcess(attempt: Int = 0) {
+        reconnectAt = nil
         guard let configURL else { return }
 
         guard let binaryURL = Bundle.main.url(forAuxiliaryExecutable: "wireproxy") else {
             state = .disconnected
             onStateChange?()
-            onFatalError?("wireproxy binary not found in app bundle.")
+            onFatalError?("wireproxy Is Missing", "The wireproxy binary wasn't found inside the app bundle.")
             return
         }
 
@@ -227,7 +232,8 @@ class WireproxyManager {
                     self.onStateChange?()
                     let stderr = stderrBuffer.text
                     self.onFatalError?(
-                        "wireproxy keeps exiting immediately — check the config."
+                        "wireproxy Keeps Exiting",
+                        "wireproxy exits immediately after starting — check the config."
                         + (stderr.isEmpty ? "" : "\n\n\(stderr)")
                     )
                     return
@@ -254,7 +260,7 @@ class WireproxyManager {
             proxyAddress = nil
             state = .disconnected
             onStateChange?()
-            onFatalError?("Failed to start wireproxy: \(error.localizedDescription)")
+            onFatalError?("wireproxy Couldn't Start", error.localizedDescription)
         }
     }
 
@@ -263,6 +269,7 @@ class WireproxyManager {
 
         // Exponential backoff: 2, 4, 8, 16, 30 seconds
         let delay = min(pow(2.0, Double(attempt + 1)), maxReconnectDelay)
+        reconnectAt = Date().addingTimeInterval(delay)
         state = .reconnecting(attempt: attempt + 1)
         onStateChange?()
 

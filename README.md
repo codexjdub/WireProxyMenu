@@ -7,7 +7,7 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" width="414" alt="The WireProxyMenu menu while connected: status and uptime, proxy address, exit IP with latency, direct IP, handshake and traffic stats, config and profile controls, and wireproxy's CPU and memory use">
+    <img src="docs/screenshot-light.png" width="404" alt="The WireProxyMenu menu while connected: status and uptime, proxy address and type, exit IP with latency, direct IP, handshake and traffic stats, config and profile controls, and wireproxy's CPU and memory use">
   </picture>
 </p>
 
@@ -86,9 +86,9 @@ open build/WireProxyMenu.app
 2. Click **Load Config…** and select your WireGuard `.conf` file
 3. Click **Connect**
 
-The proxy address (e.g. `127.0.0.1:1080`) is shown in the menu when connected. Press ⌘C with the menu open to copy it to the clipboard.
+The proxy address (e.g. `127.0.0.1:1080`) is shown in the menu when connected. Press ⌘C with the menu open to copy it to the clipboard; the menu bar icon turns into a checkmark for a moment to confirm.
 
-A few seconds after connecting, the menu also shows your exit IP — the public address your traffic leaves from, fetched through the tunnel itself. Press ⇧⌘C to copy it. Use **Check Connection** to re-fetch it and re-check tunnel health on demand.
+A few seconds after connecting, the menu also shows your exit IP — the public address your traffic leaves from, fetched through the tunnel itself. Press ⇧⌘C to copy it. Use **Check Connection** (⌘R) to re-fetch it and re-check tunnel health on demand, and **Change Config…** (⌘O) to switch files.
 
 ## Tunnel health
 

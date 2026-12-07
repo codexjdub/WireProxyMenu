@@ -26,30 +26,53 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var connectedSince: Date?
     private var menuUpdateTimer: Timer?
     private var wireproxyVersionText = "wireproxy"
+    private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
     // Re-probe on wake / network change (tunnel is most likely stale then)
     private let pathMonitor = NWPathMonitor()
     private var sawInitialPath = false
     private var probeSettleTask: Task<Void, Never>?
 
-    // Copy feedback
-    private var restoreProxyTitleTask: DispatchWorkItem?
-    private var isShowingCopyFeedback = false
-    private var restoreExitIPTitleTask: DispatchWorkItem?
-    private var isShowingExitIPCopyFeedback = false
-    private var restoreDirectIPTitleTask: DispatchWorkItem?
-    private var isShowingDirectIPCopyFeedback = false
+    // Menu bar icon: loaded once; state changes only flip its dimming. A copy
+    // briefly swaps in a checkmark — the menu has closed by then, so the menu
+    // bar is the one place feedback is still visible.
+    private let menuBarImage: NSImage? = {
+        let image = NSImage(named: "menubar")
+        image?.isTemplate = true
+        image?.accessibilityDescription = "WireProxyMenu"
+        return image
+    }()
+    private let copiedImage = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+    private var iconConnected = false
+    private var copiedFeedbackTask: Task<Void, Never>?
+
+    // Created once rather than on every 1s menu tick. Rows that tick use
+    // fixed-width digits so their text doesn't shift as numbers change.
+    private let tickingFont = NSFont.monospacedDigitSystemFont(
+        ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
+    private let statusDotFont = NSFont.systemFont(ofSize: 10)
+    private let transferFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+    private let memoryFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        return formatter
+    }()
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu = NSMenu()
         super.init()
         setupMenu()
-        setStatusTitle("Status: Disconnected")
-        updateIcon(connected: false)
+        statusItem.button?.image = menuBarImage
+        statusItem.button?.appearsDisabled = true
+        updateUI()
 
         manager.onStateChange    = { [weak self] in self?.updateUI() }
-        manager.onFatalError     = { [weak self] msg in self?.showAlert(msg) }
+        manager.onFatalError     = { [weak self] title, message in self?.showAlert(title, message) }
         manager.onPortConflict   = { [weak self] addr in self?.showPortConflictAlert(addr) }
 
         manager.reapOrphanedProcess()
@@ -130,22 +153,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         configNameMenuItem.isHidden = true
         menu.addItem(configNameMenuItem)
 
-        loadConfigMenuItem = NSMenuItem(title: "Load Config…", action: #selector(loadConfig), keyEquivalent: "")
+        loadConfigMenuItem = NSMenuItem(title: "", action: #selector(loadConfig), keyEquivalent: "o")
         loadConfigMenuItem.target = self
+        setTitle(loadConfigMenuItem, "Load Config…", symbol: "folder")
         menu.addItem(loadConfigMenuItem)
 
         profilesMenuItem = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
         profilesMenuItem.submenu = NSMenu()
+        setSymbol(profilesMenuItem, "list.bullet")
         menu.addItem(profilesMenuItem)
 
-        connectMenuItem = NSMenuItem(title: "Connect", action: #selector(toggleConnection), keyEquivalent: "")
+        // Title and icon follow the connection state (updateUI).
+        connectMenuItem = NSMenuItem(title: "", action: #selector(toggleConnection), keyEquivalent: "")
         connectMenuItem.target = self
         connectMenuItem.isEnabled = false
         menu.addItem(connectMenuItem)
 
-        checkConnectionMenuItem = NSMenuItem(title: "Check Connection", action: #selector(checkConnection), keyEquivalent: "")
+        checkConnectionMenuItem = NSMenuItem(title: "Check Connection", action: #selector(checkConnection), keyEquivalent: "r")
         checkConnectionMenuItem.target = self
         checkConnectionMenuItem.isHidden = true
+        setSymbol(checkConnectionMenuItem, "arrow.clockwise")
         menu.addItem(checkConnectionMenuItem)
 
         menu.addItem(.separator())
@@ -228,7 +255,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             attributes: [.foregroundColor: NSColor.secondaryLabelColor]
         )
         configNameMenuItem.isHidden = false
-        loadConfigMenuItem.title = "Change Config…"
+        setTitle(loadConfigMenuItem, "Change Config…", symbol: "folder")
         connectMenuItem.isEnabled = true
         UserDefaults.standard.set(url.path, forKey: "lastConfigPath")
         addToProfiles(url.path)
@@ -243,7 +270,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // A companion whose original vanished would otherwise alert at every
         // launch — clean up both, like profile selection does.
         if let ref = referencedConfigPath(of: url), !FileManager.default.fileExists(atPath: ref) {
-            showAlert("Original WireGuard config not found:\n\(ref)")
+            showAlert("Original Config Not Found",
+                      "The WireGuard config this profile points to is missing, so the profile was removed:\n\(ref)")
             forgetConfig(path)
             UserDefaults.standard.removeObject(forKey: "lastConfigPath")
             return
@@ -317,14 +345,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let url = URL(fileURLWithPath: path)
 
         guard FileManager.default.fileExists(atPath: path) else {
-            showAlert("Config file not found:\n\(url.lastPathComponent)")
+            showAlert("Config File Not Found",
+                      "\(url.lastPathComponent) is no longer where it was saved, so its profile was removed.")
             forgetConfig(path)
             return false
         }
 
         // A companion whose original vanished is unusable — clean up both.
         if let ref = referencedConfigPath(of: url), !FileManager.default.fileExists(atPath: ref) {
-            showAlert("Original WireGuard config not found:\n\(ref)")
+            showAlert("Original Config Not Found",
+                      "The WireGuard config this profile points to is missing, so the profile was removed:\n\(ref)")
             forgetConfig(path)
             return false
         }
@@ -409,7 +439,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             manager.configURL = nil
             connectMenuItem.isEnabled = false
             configNameMenuItem.isHidden = true
-            loadConfigMenuItem.title = "Load Config…"
+            setTitle(loadConfigMenuItem, "Load Config…", symbol: "folder")
             UserDefaults.standard.removeObject(forKey: "lastConfigPath")
             refreshProfilesMenu()
         }
@@ -437,87 +467,107 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
-    // MARK: - Copy Proxy
+    // MARK: - Copy
 
-    @objc private func copyDirectIP() {
-        guard let ip = manager.directIP else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ip, forType: .string)
-
-        restoreDirectIPTitleTask?.cancel()
-        isShowingDirectIPCopyFeedback = true
-        directIPMenuItem.title = "Copied!"
-
-        let task = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.isShowingDirectIPCopyFeedback = false
-            if let title = self.directIPTitle() {
-                self.directIPMenuItem.title = title
-            }
-        }
-        restoreDirectIPTitleTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+    @objc private func copyProxyAddress() {
+        guard let addr = manager.proxyAddress else { return }
+        copyToPasteboard(addr)
     }
 
     @objc private func copyExitIP() {
         guard let ip = manager.exitIP else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ip, forType: .string)
-
-        restoreExitIPTitleTask?.cancel()
-        isShowingExitIPCopyFeedback = true
-        exitIPMenuItem.title = "Copied!"
-
-        let task = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.isShowingExitIPCopyFeedback = false
-            if let title = self.exitIPTitle() {
-                self.exitIPMenuItem.title = title
-            }
-        }
-        restoreExitIPTitleTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+        copyToPasteboard(ip)
     }
 
-    @objc private func copyProxyAddress() {
-        guard let addr = manager.proxyAddress else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(addr, forType: .string)
-
-        restoreProxyTitleTask?.cancel()
-        isShowingCopyFeedback = true
-        proxyMenuItem.title = "Copied!"
-
-        let task = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.isShowingCopyFeedback = false
-            if let addr = self.manager.proxyAddress {
-                self.proxyMenuItem.title = "Proxy: \(addr)"
-            }
-        }
-        restoreProxyTitleTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+    @objc private func copyDirectIP() {
+        guard let ip = manager.directIP else { return }
+        copyToPasteboard(ip)
     }
 
-    private func clearCopyFeedback() {
-        restoreProxyTitleTask?.cancel()
-        restoreProxyTitleTask = nil
-        isShowingCopyFeedback = false
-        restoreExitIPTitleTask?.cancel()
-        restoreExitIPTitleTask = nil
-        isShowingExitIPCopyFeedback = false
-        restoreDirectIPTitleTask?.cancel()
-        restoreDirectIPTitleTask = nil
-        isShowingDirectIPCopyFeedback = false
+    private func copyToPasteboard(_ string: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        showCopiedFeedback()
+    }
+
+    /// Choosing an item closes the menu, so a "Copied!" row would go unseen;
+    /// the menu bar icon turns into a checkmark for a moment instead.
+    private func showCopiedFeedback() {
+        copiedFeedbackTask?.cancel()
+        statusItem.button?.image = copiedImage
+        statusItem.button?.appearsDisabled = false
+        copiedFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.copiedFeedbackTask = nil
+            self.statusItem.button?.image = self.menuBarImage
+            self.statusItem.button?.appearsDisabled = !self.iconConnected
+        }
     }
 
     // MARK: - UI Updates
 
-    private func setStatusTitle(_ title: String) {
-        statusMenuItem.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [.foregroundColor: NSColor.labelColor]
-        )
+    private enum StatusTone { case good, warning, idle }
+
+    /// "● Connected · 2h 14m", on a disabled (non-clickable) row. The colors
+    /// are explicit for releases that draw a disabled row's colors as given;
+    /// macOS 27 dims the row regardless (text to about half strength, the dot
+    /// toward a pastel), and the dot's hue still reads.
+    private func setStatus(_ text: String, tone: StatusTone) {
+        let dotColor: NSColor
+        switch tone {
+        case .good:    dotColor = .systemGreen
+        case .warning: dotColor = .systemOrange
+        case .idle:    dotColor = .tertiaryLabelColor
+        }
+        let title = NSMutableAttributedString(string: "●", attributes: [
+            .font: statusDotFont, .foregroundColor: dotColor, .baselineOffset: 1,
+        ])
+        title.append(NSAttributedString(string: "  " + text, attributes: [
+            .font: tickingFont, .foregroundColor: NSColor.labelColor,
+        ]))
+        statusMenuItem.attributedTitle = title
+    }
+
+    /// Disabled info rows that tick (stats, resource usage): fixed-width
+    /// digits, in the color menus use for disabled text.
+    private func setTickingInfo(_ item: NSMenuItem, _ text: String) {
+        item.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: tickingFont, .foregroundColor: NSColor.disabledControlTextColor,
+        ])
+    }
+
+    /// Where the system draws menu item icons (macOS 26 gives Quit one on its
+    /// own), these keep the action rows consistent; earlier versions stay
+    /// text-only, as their own menus are.
+    private func setSymbol(_ item: NSMenuItem, _ name: String) {
+        if #available(macOS 26, *) {
+            item.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        }
+    }
+
+    /// Retitle an action row along with its icon. No-op when unchanged —
+    /// updateUI runs every second while the menu is open.
+    private func setTitle(_ item: NSMenuItem, _ title: String, symbol: String) {
+        guard item.title != title else { return }
+        item.title = title
+        setSymbol(item, symbol)
+    }
+
+    /// "" when healthy, else the problem shown after "Connected".
+    private var connectionProblem: String {
+        if manager.tunnelHealthy == false { return " (tunnel down)" }
+        if manager.handshakeMissing { return " (no handshake — check endpoint)" }
+        return ""
+    }
+
+    private var proxyKindLabel: String? {
+        switch manager.proxyKind {
+        case "socks5": return "SOCKS5"
+        case "http":   return "HTTP"
+        case "sni":    return "SNI"
+        default:       return nil
+        }
     }
 
     private func updateUI() {
@@ -525,24 +575,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .connected:
             if connectedSince == nil { connectedSince = Date() }
             let elapsed = connectedSince.map { " · " + elapsedString(from: $0) } ?? ""
-            let tunnelDown = manager.tunnelHealthy == false
-            let noHandshake = manager.handshakeMissing
-            let problem = tunnelDown
-                ? " (tunnel down)"
-                : (noHandshake ? " (no handshake — check endpoint)" : "")
-            setStatusTitle("Status: Connected\(problem)\(elapsed)")
-            connectMenuItem.title = "Disconnect"
+            let problem = connectionProblem
+            setStatus("Connected\(problem)\(elapsed)", tone: problem.isEmpty ? .good : .warning)
+            setTitle(connectMenuItem, "Disconnect", symbol: "stop.circle")
             connectMenuItem.isEnabled = true
             checkConnectionMenuItem.isHidden = false
-            updateIcon(connected: !tunnelDown && !noHandshake)
-            if let addr = manager.proxyAddress, !isShowingCopyFeedback {
-                proxyMenuItem.title = "Proxy: \(addr)"
+            updateIcon(connected: problem.isEmpty)
+            if let addr = manager.proxyAddress {
+                proxyMenuItem.title = "Proxy: \(addr)" + (proxyKindLabel.map { " · \($0)" } ?? "")
                 proxyMenuItem.isHidden = false
             }
             if let title = exitIPTitle() {
-                if !isShowingExitIPCopyFeedback {
-                    exitIPMenuItem.title = title
-                }
+                exitIPMenuItem.title = title
                 exitIPMenuItem.isHidden = false
             } else if manager.exitIPFetching {
                 exitIPMenuItem.title = "Exit IP: checking…"
@@ -551,9 +595,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 exitIPMenuItem.isHidden = true
             }
             if let title = directIPTitle() {
-                if !isShowingDirectIPCopyFeedback {
-                    directIPMenuItem.title = title
-                }
+                directIPMenuItem.title = title
                 directIPMenuItem.isHidden = false
             } else if manager.directIPFetching {
                 directIPMenuItem.title = "Direct IP: checking…"
@@ -562,18 +604,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 directIPMenuItem.isHidden = true
             }
             if let stats = manager.tunnelStats {
-                statsMenuItem.title = statsLine(stats)
+                setTickingInfo(statsMenuItem, statsLine(stats))
                 statsMenuItem.isHidden = false
             } else {
                 statsMenuItem.isHidden = true
             }
-            versionMenuItem.title = versionLine()
+            setTickingInfo(versionMenuItem, versionLine())
 
         case .reconnecting(let attempt):
             connectedSince = nil
-            clearCopyFeedback()
-            setStatusTitle("Status: Reconnecting… (attempt \(attempt))")
-            connectMenuItem.title = "Cancel Reconnect"
+            // Counts down on the menu's existing 1s tick — no timer of its own.
+            let remaining = manager.reconnectAt.map { Int($0.timeIntervalSinceNow.rounded(.up)) } ?? 0
+            setStatus(remaining > 0
+                      ? "Reconnecting in \(remaining)s (attempt \(attempt))"
+                      : "Reconnecting… (attempt \(attempt))", tone: .warning)
+            setTitle(connectMenuItem, "Cancel Reconnect", symbol: "xmark.circle")
             connectMenuItem.isEnabled = true
             checkConnectionMenuItem.isHidden = true
             updateIcon(connected: false)
@@ -581,13 +626,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             exitIPMenuItem.isHidden = true
             directIPMenuItem.isHidden = true
             statsMenuItem.isHidden = true
-            versionMenuItem.title = wireproxyVersionText
+            setTickingInfo(versionMenuItem, wireproxyVersionText)
 
         case .disconnected:
             connectedSince = nil
-            clearCopyFeedback()
-            setStatusTitle("Status: Disconnected")
-            connectMenuItem.title = "Connect"
+            setStatus("Disconnected", tone: .idle)
+            setTitle(connectMenuItem, "Connect", symbol: "play.circle")
             // Disabled while a pending restart waits for the old process to
             // exit — the relaunch is coming; a manual start would race it.
             connectMenuItem.isEnabled = manager.configURL != nil && !manager.pendingRestart
@@ -597,15 +641,36 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             exitIPMenuItem.isHidden = true
             directIPMenuItem.isHidden = true
             statsMenuItem.isHidden = true
-            versionMenuItem.title = wireproxyVersionText
+            setTickingInfo(versionMenuItem, wireproxyVersionText)
         }
+        updateTooltip()
     }
 
     private func updateIcon(connected: Bool) {
-        let image = NSImage(named: "menubar")
-        image?.isTemplate = true
-        statusItem.button?.image = image
-        statusItem.button?.appearsDisabled = !connected
+        guard connected != iconConnected else { return }
+        iconConnected = connected
+        // A showing copy checkmark stays undimmed; its restore applies this.
+        if copiedFeedbackTask == nil {
+            statusItem.button?.appearsDisabled = !connected
+        }
+    }
+
+    /// Hover text and VoiceOver label for the menu bar icon, which otherwise
+    /// has no description. It changes only with state, so it's set only then.
+    private func updateTooltip() {
+        let state: String
+        switch manager.state {
+        case .connected:
+            state = "Connected\(connectionProblem)" + (manager.proxyAddress.map { " · \($0)" } ?? "")
+        case .reconnecting:
+            state = "Reconnecting…"
+        case .disconnected:
+            state = "Disconnected"
+        }
+        let summary = "WireProxyMenu \(appVersion) — \(state)"
+        guard let button = statusItem.button, button.toolTip != summary else { return }
+        button.toolTip = summary
+        button.setAccessibilityLabel(summary)
     }
 
     /// Flags a direct IP identical to the exit IP: usually means traffic
@@ -631,13 +696,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func versionLine() -> String {
         guard let usage = manager.resourceUsage else { return wireproxyVersionText }
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .memory
         var parts = [wireproxyVersionText]
         if let cpu = usage.cpuPercent {
             parts.append(String(format: "%.1f%% CPU", cpu))
         }
-        parts.append(formatter.string(fromByteCount: usage.residentBytes))
+        parts.append(memoryFormatter.string(fromByteCount: usage.residentBytes))
         return parts.joined(separator: " · ")
     }
 
@@ -655,10 +718,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             handshake = "No handshake yet"
         }
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        let down = formatter.string(fromByteCount: stats.rxBytes)
-        let up = formatter.string(fromByteCount: stats.txBytes)
+        let down = transferFormatter.string(fromByteCount: stats.rxBytes)
+        let up = transferFormatter.string(fromByteCount: stats.txBytes)
         return "\(handshake) · ▼ \(down) ▲ \(up)"
     }
 
@@ -755,9 +816,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func showAlert(_ message: String) {
+    private func showAlert(_ title: String, _ message: String) {
         let alert = NSAlert()
-        alert.messageText = "WireProxyMenu"
+        alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
@@ -780,7 +841,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case nil:
             return url
         case .fatal(let message):
-            showAlert("Invalid config: \(message)")
+            showAlert("Invalid Config", "\(url.lastPathComponent): \(message)")
             return nil
         case .missingProxy:
             guard let fixed = offerProxyFix(at: url, existingSection: nil) else { return nil }
@@ -867,7 +928,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard addInPlace || useCompanion else { return nil }
 
         guard let port = UInt16(portField.stringValue.trimmingCharacters(in: .whitespaces)), port > 0 else {
-            showAlert("“\(portField.stringValue)” is not a valid port number.")
+            showAlert("Invalid Port", "“\(portField.stringValue)” isn't a port number. Use a number from 1 to 65535.")
             return nil
         }
 
@@ -897,7 +958,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func appendToConfig(_ block: String, at url: URL) -> Bool {
         guard var content = try? String(contentsOf: url, encoding: .utf8) else {
-            showAlert("Could not read \(url.lastPathComponent).")
+            showAlert("Couldn't Read Config", "\(url.lastPathComponent) could not be read.")
             return false
         }
         if !content.hasSuffix("\n") { content += "\n" }
@@ -910,7 +971,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// caller making several edits can commit them in one atomic write.
     private func insertingLine(_ line: String, afterSectionHeader section: String, in url: URL) -> String? {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else {
-            showAlert("Could not read \(url.lastPathComponent).")
+            showAlert("Couldn't Read Config", "\(url.lastPathComponent) could not be read.")
             return nil
         }
         var lines = content.components(separatedBy: "\n")
@@ -925,7 +986,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 return lines.joined(separator: "\n")
             }
         }
-        showAlert("Could not find the [\(section.capitalized)] section in \(url.lastPathComponent).")
+        showAlert("Section Not Found", "Could not find the [\(section.capitalized)] section in \(url.lastPathComponent).")
         return nil
     }
 
@@ -939,7 +1000,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
             return true
         } catch {
-            showAlert("Could not update \(url.lastPathComponent): \(error.localizedDescription)")
+            showAlert("Couldn't Update Config", "\(url.lastPathComponent): \(error.localizedDescription)")
             return false
         }
     }
@@ -1071,7 +1132,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             try content.write(to: companion, atomically: true, encoding: .utf8)
             return companion
         } catch {
-            showAlert("Could not create companion config: \(error.localizedDescription)")
+            showAlert("Couldn't Create Companion File", error.localizedDescription)
             return nil
         }
     }
@@ -1195,7 +1256,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 ofItemAtPath: url.path
             )
         } catch {
-            showAlert("Could not change permissions: \(error.localizedDescription)")
+            showAlert("Couldn't Change Permissions", error.localizedDescription)
         }
         return true
     }

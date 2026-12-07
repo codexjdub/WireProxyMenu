@@ -12,6 +12,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   working in dialog text fields
 - Built in the Swift 6 language mode, so the compiler enforces data-race
   safety
+- The status row leads with a colored dot — green when connected, orange
+  when the tunnel is down, has no handshake, or is reconnecting, grey when
+  disconnected — instead of a "Status:" prefix
+- While reconnecting, the status counts down to the next attempt
+  ("Reconnecting in 8s (attempt 3)")
+- The proxy row names the proxy type (SOCKS5, HTTP, or SNI)
+- Copying an address turns the menu bar icon into a checkmark for a moment.
+  This replaces the "Copied!" row text, which appeared in a menu that had
+  already closed
+- Rows that update every second (status, tunnel stats, CPU and memory) use
+  fixed-width digits, so their text no longer shifts as numbers change
+- Alerts have titles that say what went wrong (e.g. "Invalid Port", "Config
+  File Not Found") instead of "WireProxyMenu"
+- The menu bar icon and the byte-count formatters are created once instead
+  of on every one-second menu update
 
 ### Fixed
 - Each launch ran a second, redundant round of connection probes about two
@@ -24,7 +39,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   doesn't exist; they now use the wireproxy release download or `go install`
 
 ### Added
-- README screenshot of the menu (synthetic, with documentation-range IPs)
+- ⌘O for Change Config… and ⌘R for Check Connection while the menu is open
+- The menu bar icon has a tooltip and VoiceOver label with the connection
+  state and proxy address
+- Action rows carry SF Symbol icons on macOS versions that draw menu icons
+- README screenshot of the menu (rendered by AppKit over a generated
+  backdrop, with documentation-range IPs)
 
 ## [1.6.2] - 2026-12-06
 
