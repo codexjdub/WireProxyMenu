@@ -18,7 +18,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var connectMenuItem: NSMenuItem!
     private var checkConnectionMenuItem: NSMenuItem!
     private var configNameMenuItem: NSMenuItem!   // disabled label: "Config: file.conf"
-    private var loadConfigMenuItem: NSMenuItem!   // always "Load Config…"
+    private var loadConfigMenuItem: NSMenuItem!   // "Load Config…", or "Change Config…" once one is set
     private var profilesMenuItem: NSMenuItem!
     private var versionMenuItem: NSMenuItem!
 
@@ -29,6 +29,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // Re-probe on wake / network change (tunnel is most likely stale then)
     private let pathMonitor = NWPathMonitor()
+    private var sawInitialPath = false
     private var probeSettleTask: Task<Void, Never>?
 
     // Copy feedback
@@ -63,11 +64,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             Task { @MainActor [weak self] in self?.refreshProbesAfterSettling() }
         }
         pathMonitor.pathUpdateHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshProbesAfterSettling() }
+            Task { @MainActor [weak self] in self?.networkPathChanged() }
         }
         pathMonitor.start(queue: .global(qos: .utility))
 
         restoreConfig()
+    }
+
+    /// NWPathMonitor reports the current path immediately on start — not a
+    /// change; refreshing then would only restart the probes the launch's
+    /// own connect just started.
+    private func networkPathChanged() {
+        guard sawInitialPath else {
+            sawInitialPath = true
+            return
+        }
+        refreshProbesAfterSettling()
     }
 
     /// Coalesces bursts of wake/path events into one probe refresh, delayed
@@ -191,16 +203,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         guard let resolved = resolveValidConfig(at: url) else { return }
-        let wasRunning: Bool
-        switch manager.state {
-        case .connected, .reconnecting: wasRunning = true
-        case .disconnected:             wasRunning = false
-        }
         // A companion replaced the original — don't keep a profile entry
         // that would re-trigger the fix dialog on every selection.
         if resolved.path != url.path { removeProfileEntry(url.path) }
         setConfig(resolved)
-        if wasRunning { manager.restart() }
+        if managerIsActive { manager.restart() }
     }
 
     private func setConfig(_ url: URL) {
@@ -299,33 +306,42 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func selectProfile(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
+        guard let path = sender.representedObject as? String,
+              activateProfile(path) else { return }
+        if managerIsActive { manager.restart() }
+    }
+
+    /// Validate a saved profile and make it the active config. An unusable
+    /// profile is reported and forgotten. Returns false if nothing changed.
+    private func activateProfile(_ path: String) -> Bool {
         let url = URL(fileURLWithPath: path)
 
         guard FileManager.default.fileExists(atPath: path) else {
             showAlert("Config file not found:\n\(url.lastPathComponent)")
             forgetConfig(path)
-            return
+            return false
         }
 
         // A companion whose original vanished is unusable — clean up both.
         if let ref = referencedConfigPath(of: url), !FileManager.default.fileExists(atPath: ref) {
             showAlert("Original WireGuard config not found:\n\(ref)")
             forgetConfig(path)
-            return
+            return false
         }
 
-        guard let resolved = resolveValidConfig(at: url) else { return }
-
-        let wasRunning: Bool
-        switch manager.state {
-        case .connected, .reconnecting: wasRunning = true
-        case .disconnected:             wasRunning = false
-        }
+        guard let resolved = resolveValidConfig(at: url) else { return false }
 
         if resolved.path != url.path { removeProfileEntry(url.path) }
         setConfig(resolved)
-        if wasRunning { manager.restart() }
+        return true
+    }
+
+    /// Running or about to retry — a config switch must relaunch.
+    private var managerIsActive: Bool {
+        switch manager.state {
+        case .connected, .reconnecting: return true
+        case .disconnected:             return false
+        }
     }
 
     private func removeProfileEntry(_ path: String) {
@@ -381,13 +397,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         UserDefaults.standard.removeObject(forKey: "lastConfigPath")
         forgetConfig(path)
 
-        if let next = savedProfiles().first {
-            let wasRunning: Bool
-            switch manager.state {
-            case .connected, .reconnecting: wasRunning = true
-            case .disconnected:             wasRunning = false
-            }
-            setConfig(URL(fileURLWithPath: next))
+        // Fall back to the next profile still on disk, through the same
+        // checks as choosing it from the menu; missing ones stay listed and
+        // are reported when selected.
+        let wasRunning = managerIsActive
+        if let next = savedProfiles().first(where: { FileManager.default.fileExists(atPath: $0) }),
+           activateProfile(next) {
             if wasRunning { manager.restart() }
         } else {
             manager.stop()
@@ -677,7 +692,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 data: pipe.fileHandleForReading.readDataToEndOfFile(),
                 encoding: .utf8
             )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // Output format: "wireproxy, version 1.1.2" — take the last token
+            // Output format: "wireproxy, version 1.1.3" — take the last token
             let version = output.components(separatedBy: .whitespaces).last ?? ""
             Task { @MainActor [weak self] in
                 guard let self else { return }
