@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-07
+
 ### Added
 - **Location for the direct IP** too, under each IP as an indented row,
   and the **UTC offset** for both. When the exit's offset differs from
@@ -339,7 +341,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.8.0
 [1.7.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.7.0
 [1.6.3]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.3
 [1.6.2]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.2
