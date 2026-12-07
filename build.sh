@@ -27,11 +27,11 @@ swiftc \
   -sdk "$SDK" \
   -target arm64-apple-macosx13.0 \
   -framework AppKit \
-  -framework SwiftUI \
   -framework UniformTypeIdentifiers \
+  -swift-version 6 \
   -O \
   -o "$MACOS_DIR/WireProxyMenu" \
-  "$SRC_DIR/WireProxyMenuApp.swift" \
+  "$SRC_DIR/main.swift" \
   "$SRC_DIR/AppDelegate.swift" \
   "$SRC_DIR/StatusBarController.swift" \
   "$SRC_DIR/WireproxyManager.swift"

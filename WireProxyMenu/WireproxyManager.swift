@@ -131,9 +131,10 @@ class WireproxyManager {
         let pid = pid_t(stored)
         guard Darwin.kill(pid, 0) == 0 else { return }  // no longer running
 
-        var buffer = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return }
-        let path = String(cString: buffer)
+        var buffer = [UInt8](repeating: 0, count: 4096)  // PROC_PIDPATHINFO_MAXSIZE
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return }
+        let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
         guard path.hasSuffix("WireProxyMenu.app/Contents/MacOS/wireproxy") else { return }
 
         Darwin.kill(pid, SIGTERM)
