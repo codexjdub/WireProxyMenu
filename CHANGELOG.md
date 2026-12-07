@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-06
+
 ### Changed
 - Release builds are signed with a self-signed `codexjdub` certificate
   instead of ad-hoc, so macOS recognizes each update as the same app and
@@ -14,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Downloads still need the `xattr -cr` step, since the app isn't notarized.
   `build.sh` falls back to ad-hoc when the certificate isn't in the keychain,
   and `SIGN_IDENTITY` overrides it
+
+### Fixed
+- The background task that reads the bundled wireproxy's version no longer
+  holds the menu controller strongly; newer Swift toolchains flagged it, and
+  the build is warning-free again
 
 ## [1.6.1] - 2026-08-10
 
@@ -220,7 +227,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.2
 [1.6.1]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.1
 [1.6.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.0
 [1.5.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.5.0
