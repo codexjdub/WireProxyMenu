@@ -3,27 +3,44 @@ import Darwin
 import Network
 import UniformTypeIdentifiers
 
+/// What the menu shows about a config's tunnel, read from its WireGuard file
+/// (the referenced original for a companion) when it connects.
+private struct TunnelConfigInfo {
+    var server: String?      // the first peer's endpoint host
+    var extraPeers = 0
+    var checkAlive = false   // wireproxy reads CheckAlive from this file too
+    var isCompanion = false
+}
+
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu: NSMenu
     let manager = WireproxyManager()
 
-    // Menu items
-    private var statusMenuItem: NSMenuItem!
-    private var proxyMenuItem: NSMenuItem!
-    private var exitIPMenuItem: NSMenuItem!
-    private var directIPMenuItem: NSMenuItem!
-    private var statsMenuItem: NSMenuItem!
-    private var connectMenuItem: NSMenuItem!
-    private var checkConnectionMenuItem: NSMenuItem!
-    private var configNameMenuItem: NSMenuItem!   // disabled label: "Config: file.conf"
-    private var loadConfigMenuItem: NSMenuItem!   // "Load Config…", or "Change Config…" once one is set
-    private var profilesMenuItem: NSMenuItem!
-    private var versionMenuItem: NSMenuItem!
+    // Menu, top to bottom: header; Connection and Tunnel sections (shown
+    // while connected); Configs; versions and Quit.
+    private let header = MenuHeaderView()
+    private var connectionSection: [NSMenuItem] = []
+    private var tunnelSection: [NSMenuItem] = []
+    private var proxyItem: NSMenuItem!
+    private var exitIPItem: NSMenuItem!
+    private var locationItem: NSMenuItem!
+    private var directIPItem: NSMenuItem!
+    private var serverItem: NSMenuItem!
+    private var handshakeItem: NSMenuItem!
+    private var healthItem: NSMenuItem!
+    private var trafficItem: NSMenuItem!
+    private var speedItem: NSMenuItem!
+    private var openConfigItem: NSMenuItem!
+    private var configRows: [NSMenuItem] = []   // saved configs, above Open Config…
+    private let activeConfigMenu = NSMenu()     // the active config's ▸
+    private var versionItem: NSMenuItem!
+    private var isMenuOpen = false
 
     // Connection start (elapsed time is rendered while the menu is open)
     private var connectedSince: Date?
+    private var tunnelConfig = TunnelConfigInfo()
     private var menuUpdateTimer: Timer?
     private var wireproxyVersionText = "wireproxy"
     private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -46,20 +63,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var iconConnected = false
     private var copiedFeedbackTask: Task<Void, Never>?
 
-    // Created once rather than on every 1s menu tick. Rows that tick use
-    // fixed-width digits so their text doesn't shift as numbers change.
+    // Created once rather than on every 1s menu tick. Values use fixed-width
+    // digits so their text doesn't shift as numbers change.
+    private let menuFont = NSFont.menuFont(ofSize: 0)
     private let tickingFont = NSFont.monospacedDigitSystemFont(
         ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
-    private let statusDotFont = NSFont.systemFont(ofSize: 10)
+    private let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private let statusDotFont = NSFont.systemFont(ofSize: 9)
     private let transferFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false  // "0 KB", not "Zero KB"
+        return formatter
+    }()
+    private let rateFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.allowsNonnumericFormatting = false
         return formatter
     }()
     private let memoryFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .memory
         return formatter
+    }()
+    /// Info rows align their values on one tab stop past the widest label.
+    private lazy var infoParagraph: NSParagraphStyle = {
+        let labels = ["Proxy", "Exit IP", "Location", "Direct IP", "Server", "Handshake", "Health", "Traffic", "Speed"]
+        let widest = labels.map { ($0 as NSString).size(withAttributes: [.font: menuFont]).width }.max() ?? 70
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .left, location: ceil(widest) + 14)]
+        return style
     }()
 
     override init() {
@@ -119,70 +154,65 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - Menu Setup
 
     private func setupMenu() {
-        statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        statusMenuItem.isEnabled = false
-        menu.addItem(statusMenuItem)
+        // Rows manage their own enabled state. Info rows stay enabled even
+        // without an action: macOS 27 dims disabled rows whatever their colors.
+        menu.autoenablesItems = false
 
-        proxyMenuItem = NSMenuItem(title: "", action: #selector(copyProxyAddress), keyEquivalent: "c")
-        proxyMenuItem.keyEquivalentModifierMask = .command
-        proxyMenuItem.target = self
-        proxyMenuItem.isHidden = true
-        menu.addItem(proxyMenuItem)
-
-        exitIPMenuItem = NSMenuItem(title: "", action: #selector(copyExitIP), keyEquivalent: "c")
-        exitIPMenuItem.keyEquivalentModifierMask = [.command, .shift]
-        exitIPMenuItem.target = self
-        exitIPMenuItem.isHidden = true
-        menu.addItem(exitIPMenuItem)
-
-        directIPMenuItem = NSMenuItem(title: "", action: #selector(copyDirectIP), keyEquivalent: "")
-        directIPMenuItem.target = self
-        directIPMenuItem.isHidden = true
-        menu.addItem(directIPMenuItem)
-
-        statsMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        statsMenuItem.isEnabled = false
-        statsMenuItem.isHidden = true
-        menu.addItem(statsMenuItem)
-
+        // The view's toggle handles clicks; the item's action is there for
+        // ⌘K, since Return on a highlighted view row does nothing.
+        let headerItem = NSMenuItem(title: "Connection", action: #selector(toggleConnection), keyEquivalent: "k")
+        headerItem.target = self
+        headerItem.view = header
+        header.toggle.target = self
+        header.toggle.action = #selector(toggleConnection)
+        header.toggle.toolTip = "Connect or disconnect (⌘K)"
+        menu.addItem(headerItem)
         menu.addItem(.separator())
 
-        configNameMenuItem = NSMenuItem(title: "", action: #selector(revealConfigInFinder), keyEquivalent: "")
-        configNameMenuItem.target = self
-        configNameMenuItem.toolTip = "Reveal in Finder"
-        configNameMenuItem.isHidden = true
-        menu.addItem(configNameMenuItem)
+        proxyItem = infoItem(#selector(copyProxyAddress), key: "c")
+        exitIPItem = infoItem(#selector(copyExitIP), key: "c", modifiers: [.command, .shift])
+        locationItem = infoItem(nil)
+        directIPItem = infoItem(#selector(copyDirectIP))
+        connectionSection = [sectionHeader("Connection"), proxyItem, exitIPItem, locationItem, directIPItem, .separator()]
 
-        loadConfigMenuItem = NSMenuItem(title: "", action: #selector(loadConfig), keyEquivalent: "o")
-        loadConfigMenuItem.target = self
-        setTitle(loadConfigMenuItem, "Load Config…", symbol: "folder")
-        menu.addItem(loadConfigMenuItem)
+        serverItem = infoItem(#selector(copyServer))
+        handshakeItem = infoItem(nil)
+        healthItem = infoItem(nil)
+        trafficItem = infoItem(nil)
+        speedItem = infoItem(nil)
+        let checkConnectionItem = NSMenuItem(title: "Check Connection", action: #selector(checkConnection), keyEquivalent: "r")
+        checkConnectionItem.target = self
+        setSymbol(checkConnectionItem, "arrow.clockwise")
+        tunnelSection = [sectionHeader("Tunnel"), serverItem, handshakeItem, healthItem, trafficItem, speedItem,
+                         checkConnectionItem, .separator()]
+        (connectionSection + tunnelSection).forEach(menu.addItem)
 
-        profilesMenuItem = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
-        profilesMenuItem.submenu = NSMenu()
-        setSymbol(profilesMenuItem, "list.bullet")
-        menu.addItem(profilesMenuItem)
-
-        // Title and icon follow the connection state (updateUI).
-        connectMenuItem = NSMenuItem(title: "", action: #selector(toggleConnection), keyEquivalent: "")
-        connectMenuItem.target = self
-        connectMenuItem.isEnabled = false
-        menu.addItem(connectMenuItem)
-
-        checkConnectionMenuItem = NSMenuItem(title: "Check Connection", action: #selector(checkConnection), keyEquivalent: "r")
-        checkConnectionMenuItem.target = self
-        checkConnectionMenuItem.isHidden = true
-        setSymbol(checkConnectionMenuItem, "arrow.clockwise")
-        menu.addItem(checkConnectionMenuItem)
-
+        menu.addItem(sectionHeader("Configs"))
+        openConfigItem = NSMenuItem(title: "Open Config…", action: #selector(loadConfig), keyEquivalent: "o")
+        openConfigItem.target = self
+        setSymbol(openConfigItem, "plus")
+        menu.addItem(openConfigItem)
         menu.addItem(.separator())
 
-        versionMenuItem = NSMenuItem(title: "wireproxy", action: nil, keyEquivalent: "")
-        versionMenuItem.isEnabled = false
-        menu.addItem(versionMenuItem)
+        let showInFinder = NSMenuItem(title: "Show in Finder", action: #selector(revealConfigInFinder), keyEquivalent: "")
+        showInFinder.target = self
+        setSymbol(showInFinder, "folder")
+        let remove = NSMenuItem(title: "Remove from List…", action: #selector(removeActiveProfile), keyEquivalent: "")
+        remove.target = self
+        setSymbol(remove, "minus.circle")
+        activeConfigMenu.autoenablesItems = false
+        activeConfigMenu.addItem(showInFinder)
+        activeConfigMenu.addItem(remove)
 
-        let quitItem = NSMenuItem(title: "Quit WireProxyMenu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quitItem)
+        let appVersionItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        appVersionItem.isEnabled = false
+        setTickingInfo(appVersionItem, "WireProxyMenu \(appVersion)")
+        menu.addItem(appVersionItem)
+        versionItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+
+        menu.addItem(NSMenuItem(title: "Quit WireProxyMenu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         menu.delegate = self
         statusItem.menu = menu
@@ -193,6 +223,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // must be added in .common modes — menu tracking runs the run loop in
     // eventTracking mode, where a default-mode timer never fires.
     func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
         manager.refreshTunnelStats()
         manager.sampleResourceUsage()
         updateUI()
@@ -211,6 +242,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
         menuUpdateTimer?.invalidate()
         menuUpdateTimer = nil
     }
@@ -248,18 +280,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             warnIfIPv6Unroutable(url)
         }
         manager.configURL = url
-        // Keep the label look (secondary color) even though the row is
-        // clickable — it reveals the config in Finder.
-        configNameMenuItem.attributedTitle = NSAttributedString(
-            string: "Config: \(url.lastPathComponent)",
-            attributes: [.foregroundColor: NSColor.secondaryLabelColor]
-        )
-        configNameMenuItem.isHidden = false
-        setTitle(loadConfigMenuItem, "Change Config…", symbol: "folder")
-        connectMenuItem.isEnabled = true
         UserDefaults.standard.set(url.path, forKey: "lastConfigPath")
         addToProfiles(url.path)
         refreshProfilesMenu()
+        updateUI()
     }
 
     private func restoreConfig() {
@@ -298,38 +322,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Saved configs, listed inline under "Configs": clicking one switches to
+    /// it; the active one (checked) carries Show in Finder and Remove from List.
     private func refreshProfilesMenu() {
-        guard let submenu = profilesMenuItem.submenu else { return }
-        submenu.removeAllItems()
+        for row in configRows {
+            row.submenu = nil  // frees activeConfigMenu for the new active row
+            menu.removeItem(row)
+        }
+        configRows.removeAll()
 
         let activePath = UserDefaults.standard.string(forKey: "lastConfigPath")
         let profiles = savedProfiles()
+        // Detect duplicate filenames so we can show the parent folder
+        let filenames = profiles.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let duplicates = Set(filenames.filter { name in filenames.filter { $0 == name }.count > 1 })
 
-        if profiles.isEmpty {
-            let empty = NSMenuItem(title: "No profiles saved", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            submenu.addItem(empty)
-        } else {
-            // Detect duplicate filenames so we can show the parent folder
-            let filenames = profiles.map { URL(fileURLWithPath: $0).lastPathComponent }
-            let duplicates = Set(filenames.filter { name in filenames.filter { $0 == name }.count > 1 })
-
-            for path in profiles {
-                let url = URL(fileURLWithPath: path)
-                let title = duplicates.contains(url.lastPathComponent)
-                    ? "\(url.lastPathComponent)  — \(url.deletingLastPathComponent().lastPathComponent)"
-                    : url.lastPathComponent
-                let item = NSMenuItem(title: title, action: #selector(selectProfile(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = path
-                item.state = (path == activePath) ? .on : .off
-                submenu.addItem(item)
+        var index = menu.index(of: openConfigItem)
+        for path in profiles {
+            let url = URL(fileURLWithPath: path)
+            let row = NSMenuItem(title: duplicates.contains(url.lastPathComponent)
+                                     ? "\(url.lastPathComponent)  — \(url.deletingLastPathComponent().lastPathComponent)"
+                                     : url.lastPathComponent,
+                                 action: nil, keyEquivalent: "")
+            row.representedObject = path
+            // For a companion, the file the user knows is the original.
+            row.toolTip = referencedConfigPath(of: url) ?? path
+            if path == activePath {
+                row.state = .on
+                row.submenu = activeConfigMenu
+            } else {
+                row.action = #selector(selectProfile(_:))
+                row.target = self
             }
-            submenu.addItem(.separator())
-            let remove = NSMenuItem(title: "Remove Active Profile", action: #selector(removeActiveProfile), keyEquivalent: "")
-            remove.target = self
-            remove.isEnabled = activePath != nil
-            submenu.addItem(remove)
+            menu.insertItem(row, at: index)
+            index += 1
+            configRows.append(row)
         }
     }
 
@@ -437,16 +464,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             manager.stop()
             manager.configURL = nil
-            connectMenuItem.isEnabled = false
-            configNameMenuItem.isHidden = true
-            setTitle(loadConfigMenuItem, "Load Config…", symbol: "folder")
             UserDefaults.standard.removeObject(forKey: "lastConfigPath")
             refreshProfilesMenu()
+            updateUI()
         }
     }
 
     // MARK: - Connection
 
+    /// From the header's toggle (the menu stays open, showing the result)
+    /// and from ⌘K.
     @objc private func toggleConnection() {
         switch manager.state {
         case .connected, .reconnecting:
@@ -454,6 +481,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .disconnected:
             manager.start()
         }
+        // start() can decline (no config, a restart still pending): put the
+        // toggle back in step with the actual state.
+        updateUI()
     }
 
     @objc private func checkConnection() {
@@ -484,6 +514,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         copyToPasteboard(ip)
     }
 
+    @objc private func copyServer() {
+        guard let server = tunnelConfig.server else { return }
+        copyToPasteboard(server)
+    }
+
     private func copyToPasteboard(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
@@ -505,32 +540,43 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    // MARK: - UI Updates
+    // MARK: - Menu Rows
 
-    private enum StatusTone { case good, warning, idle }
-
-    /// "● Connected · 2h 14m", on a disabled (non-clickable) row. The colors
-    /// are explicit for releases that draw a disabled row's colors as given;
-    /// macOS 27 dims the row regardless (text to about half strength, the dot
-    /// toward a pastel), and the dot's hue still reads.
-    private func setStatus(_ text: String, tone: StatusTone) {
-        let dotColor: NSColor
-        switch tone {
-        case .good:    dotColor = .systemGreen
-        case .warning: dotColor = .systemOrange
-        case .idle:    dotColor = .tertiaryLabelColor
-        }
-        let title = NSMutableAttributedString(string: "●", attributes: [
-            .font: statusDotFont, .foregroundColor: dotColor, .baselineOffset: 1,
-        ])
-        title.append(NSAttributedString(string: "  " + text, attributes: [
-            .font: tickingFont, .foregroundColor: NSColor.labelColor,
-        ]))
-        statusMenuItem.attributedTitle = title
+    /// A label/value row (see setInfo). Rows without an action are inert but
+    /// stay enabled, so they draw at full strength.
+    private func infoItem(_ action: Selector?, key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+        let item = NSMenuItem(title: "", action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        item.target = self
+        return item
     }
 
-    /// Disabled info rows that tick (stats, resource usage): fixed-width
-    /// digits, in the color menus use for disabled text.
+    /// Grey label, value aligned on the shared tab stop. Also shows the row.
+    private func setInfo(_ item: NSMenuItem, _ label: String, _ value: String, color: NSColor = .labelColor) {
+        let title = NSMutableAttributedString(string: label + "\t", attributes: [
+            .font: menuFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: infoParagraph,
+        ])
+        title.append(NSAttributedString(string: value, attributes: [
+            .font: tickingFont, .foregroundColor: color, .paragraphStyle: infoParagraph,
+        ]))
+        item.attributedTitle = title
+        item.isHidden = false
+    }
+
+    private func sectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14, *) { return NSMenuItem.sectionHeader(title: title) }
+        // macOS 13 has no section headers: a small grey caption instead.
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        return item
+    }
+
+    /// The footer's version rows: disabled, in the color menus use for
+    /// disabled text, with fixed-width digits.
     private func setTickingInfo(_ item: NSMenuItem, _ text: String) {
         item.attributedTitle = NSAttributedString(string: text, attributes: [
             .font: tickingFont, .foregroundColor: NSColor.disabledControlTextColor,
@@ -546,19 +592,32 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Retitle an action row along with its icon. No-op when unchanged —
-    /// updateUI runs every second while the menu is open.
-    private func setTitle(_ item: NSMenuItem, _ title: String, symbol: String) {
-        guard item.title != title else { return }
-        item.title = title
-        setSymbol(item, symbol)
+    // MARK: - UI Updates
+
+    private enum StatusTone { case good, warning, idle }
+
+    /// The header's status line: a colored dot, then the state.
+    private func setHeaderStatus(_ text: String, tone: StatusTone) {
+        let dotColor: NSColor
+        switch tone {
+        case .good:    dotColor = .systemGreen
+        case .warning: dotColor = .systemOrange
+        case .idle:    dotColor = .tertiaryLabelColor
+        }
+        let status = NSMutableAttributedString(string: "●  ", attributes: [
+            .font: statusDotFont, .foregroundColor: dotColor, .baselineOffset: 1,
+        ])
+        status.append(NSAttributedString(string: text, attributes: [
+            .font: statusFont, .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        header.setStatus(status)
     }
 
-    /// "" when healthy, else the problem shown after "Connected".
-    private var connectionProblem: String {
-        if manager.tunnelHealthy == false { return " (tunnel down)" }
-        if manager.handshakeMissing { return " (no handshake — check endpoint)" }
-        return ""
+    /// What's wrong with a connected tunnel, if anything.
+    private var connectionProblem: String? {
+        if manager.tunnelHealthy == false { return "tunnel down" }
+        if manager.handshakeMissing { return "no handshake" }
+        return nil
     }
 
     private var proxyKindLabel: String? {
@@ -573,77 +632,147 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func updateUI() {
         switch manager.state {
         case .connected:
-            if connectedSince == nil { connectedSince = Date() }
-            let elapsed = connectedSince.map { " · " + elapsedString(from: $0) } ?? ""
-            let problem = connectionProblem
-            setStatus("Connected\(problem)\(elapsed)", tone: problem.isEmpty ? .good : .warning)
-            setTitle(connectMenuItem, "Disconnect", symbol: "stop.circle")
-            connectMenuItem.isEnabled = true
-            checkConnectionMenuItem.isHidden = false
-            updateIcon(connected: problem.isEmpty)
-            if let addr = manager.proxyAddress {
-                proxyMenuItem.title = "Proxy: \(addr)" + (proxyKindLabel.map { " · \($0)" } ?? "")
-                proxyMenuItem.isHidden = false
+            if connectedSince == nil {
+                connectedSince = Date()
+                // Re-read at each connect, so edits to the file show up.
+                tunnelConfig = manager.configURL.map { tunnelConfigInfo(for: $0) } ?? TunnelConfigInfo()
             }
-            if let title = exitIPTitle() {
-                exitIPMenuItem.title = title
-                exitIPMenuItem.isHidden = false
-            } else if manager.exitIPFetching {
-                exitIPMenuItem.title = "Exit IP: checking…"
-                exitIPMenuItem.isHidden = false
+            if manager.tunnelHealthy == false {
+                setHeaderStatus("Connected — tunnel down", tone: .warning)
+            } else if manager.handshakeMissing {
+                setHeaderStatus("No handshake — check endpoint", tone: .warning)
             } else {
-                exitIPMenuItem.isHidden = true
+                setHeaderStatus("Connected · " + (connectedSince.map { elapsedString(from: $0) } ?? ""), tone: .good)
             }
-            if let title = directIPTitle() {
-                directIPMenuItem.title = title
-                directIPMenuItem.isHidden = false
-            } else if manager.directIPFetching {
-                directIPMenuItem.title = "Direct IP: checking…"
-                directIPMenuItem.isHidden = false
-            } else {
-                directIPMenuItem.isHidden = true
-            }
-            if let stats = manager.tunnelStats {
-                setTickingInfo(statsMenuItem, statsLine(stats))
-                statsMenuItem.isHidden = false
-            } else {
-                statsMenuItem.isHidden = true
-            }
-            setTickingInfo(versionMenuItem, versionLine())
+            updateIcon(connected: connectionProblem == nil)
+            updateConnectionRows()
+            setTickingInfo(versionItem, versionLine())
 
         case .reconnecting(let attempt):
             connectedSince = nil
             // Counts down on the menu's existing 1s tick — no timer of its own.
             let remaining = manager.reconnectAt.map { Int($0.timeIntervalSinceNow.rounded(.up)) } ?? 0
-            setStatus(remaining > 0
-                      ? "Reconnecting in \(remaining)s (attempt \(attempt))"
-                      : "Reconnecting… (attempt \(attempt))", tone: .warning)
-            setTitle(connectMenuItem, "Cancel Reconnect", symbol: "xmark.circle")
-            connectMenuItem.isEnabled = true
-            checkConnectionMenuItem.isHidden = true
+            setHeaderStatus(remaining > 0
+                            ? "Reconnecting in \(remaining)s (attempt \(attempt))"
+                            : "Reconnecting… (attempt \(attempt))", tone: .warning)
             updateIcon(connected: false)
-            proxyMenuItem.isHidden = true
-            exitIPMenuItem.isHidden = true
-            directIPMenuItem.isHidden = true
-            statsMenuItem.isHidden = true
-            setTickingInfo(versionMenuItem, wireproxyVersionText)
+            (connectionSection + tunnelSection).forEach { $0.isHidden = true }
+            setTickingInfo(versionItem, wireproxyVersionText)
 
         case .disconnected:
             connectedSince = nil
-            setStatus("Disconnected", tone: .idle)
-            setTitle(connectMenuItem, "Connect", symbol: "play.circle")
-            // Disabled while a pending restart waits for the old process to
-            // exit — the relaunch is coming; a manual start would race it.
-            connectMenuItem.isEnabled = manager.configURL != nil && !manager.pendingRestart
-            checkConnectionMenuItem.isHidden = true
+            // A config switch passes through here while the old process exits.
+            setHeaderStatus(manager.pendingRestart ? "Restarting…"
+                            : manager.configURL == nil ? "No config — open one below" : "Disconnected", tone: .idle)
             updateIcon(connected: false)
-            proxyMenuItem.isHidden = true
-            exitIPMenuItem.isHidden = true
-            directIPMenuItem.isHidden = true
-            statsMenuItem.isHidden = true
-            setTickingInfo(versionMenuItem, wireproxyVersionText)
+            (connectionSection + tunnelSection).forEach { $0.isHidden = true }
+            setTickingInfo(versionItem, wireproxyVersionText)
+        }
+
+        // The toggle shows intent: on while connected or retrying. Turning it
+        // on waits out a restart whose old process is still exiting — the
+        // relaunch is coming, and a manual start would race it.
+        switch manager.state {
+        case .connected, .reconnecting:
+            header.toggle.isOn = true
+            header.toggle.isEnabled = true
+        case .disconnected:
+            header.toggle.isOn = false
+            header.toggle.isEnabled = manager.configURL != nil && !manager.pendingRestart
         }
         updateTooltip()
+    }
+
+    /// The Connection and Tunnel sections, while connected. Rows whose data
+    /// is still on its way say so rather than appearing later, which would
+    /// make the open menu jump.
+    private func updateConnectionRows() {
+        (connectionSection + tunnelSection).forEach { $0.isHidden = false }
+
+        if let addr = manager.proxyAddress {
+            setInfo(proxyItem, "Proxy", addr + (proxyKindLabel.map { " · \($0)" } ?? ""))
+        } else {
+            proxyItem.isHidden = true
+        }
+
+        // Latency is the full request round trip through the proxy and tunnel.
+        if let ip = manager.exitIP {
+            setInfo(exitIPItem, "Exit IP", ip + (manager.exitIPLatencyMs.map { " · \($0) ms" } ?? ""))
+        } else if manager.exitIPFetching {
+            setInfo(exitIPItem, "Exit IP", "checking…", color: .secondaryLabelColor)
+        } else {
+            exitIPItem.isHidden = true
+        }
+
+        if let location = manager.exitLocation, let text = locationText(location) {
+            setInfo(locationItem, "Location", text)
+            locationItem.toolTip = locationDetail(location)
+        } else if manager.exitIPFetching {
+            setInfo(locationItem, "Location", "checking…", color: .secondaryLabelColor)
+            locationItem.toolTip = nil
+        } else {
+            locationItem.isHidden = true
+        }
+
+        // A match usually means traffic isn't leaving through the tunnel.
+        // Stated, not alarmed — an endpoint on your own network legitimately
+        // shares your public IP.
+        if let ip = manager.directIP {
+            setInfo(directIPItem, "Direct IP", ip + (manager.exitIP == ip ? " · same as exit IP" : ""))
+        } else if manager.directIPFetching {
+            setInfo(directIPItem, "Direct IP", "checking…", color: .secondaryLabelColor)
+        } else {
+            directIPItem.isHidden = true
+        }
+
+        if let server = tunnelConfig.server {
+            setInfo(serverItem, "Server", server + (tunnelConfig.extraPeers > 0 ? " +\(tunnelConfig.extraPeers) more" : ""))
+        } else {
+            serverItem.isHidden = true
+        }
+
+        let stats = manager.tunnelStats
+        if let stats {
+            setInfo(handshakeItem, "Handshake", handshakeText(stats))
+        } else {
+            setInfo(handshakeItem, "Handshake", "—", color: .secondaryLabelColor)
+        }
+        setHealthRow()
+        if let stats {
+            setInfo(trafficItem, "Traffic", "▼ \(transferFormatter.string(fromByteCount: stats.rxBytes))   "
+                                            + "▲ \(transferFormatter.string(fromByteCount: stats.txBytes))")
+        } else {
+            setInfo(trafficItem, "Traffic", "—", color: .secondaryLabelColor)
+        }
+        // Needs two samples, so it fills in on the menu's second tick.
+        if let rates = manager.tunnelRates {
+            setInfo(speedItem, "Speed", "▼ \(rateText(rates.rxPerSecond))   ▲ \(rateText(rates.txPerSecond))")
+        } else {
+            setInfo(speedItem, "Speed", "—", color: .secondaryLabelColor)
+        }
+    }
+
+    private func setHealthRow() {
+        guard tunnelConfig.checkAlive else {
+            // A companion exists to keep the original importable elsewhere,
+            // and standard WireGuard clients reject CheckAlive — so no nudge.
+            if tunnelConfig.isCompanion {
+                setInfo(healthItem, "Health", "Not monitored", color: .secondaryLabelColor)
+                healthItem.toolTip = "Tunnel health needs CheckAlive in your WireGuard config, which standard "
+                    + "WireGuard clients reject. Your config is kept compatible, so it isn't monitored."
+            } else {
+                setInfo(healthItem, "Health", "Not monitored — add CheckAlive", color: .secondaryLabelColor)
+                healthItem.toolTip = "Add CheckAlive = 1.1.1.1 to the [Interface] section of your config "
+                    + "so WireProxyMenu can tell when the tunnel stops passing traffic."
+            }
+            return
+        }
+        healthItem.toolTip = nil
+        switch manager.tunnelHealthy {
+        case true?:  setInfo(healthItem, "Health", "OK")
+        case false?: setInfo(healthItem, "Health", "Tunnel down", color: .systemOrange)
+        case nil:    setInfo(healthItem, "Health", "checking…", color: .secondaryLabelColor)
+        }
     }
 
     private func updateIcon(connected: Bool) {
@@ -661,7 +790,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let state: String
         switch manager.state {
         case .connected:
-            state = "Connected\(connectionProblem)" + (manager.proxyAddress.map { " · \($0)" } ?? "")
+            state = "Connected" + (connectionProblem.map { " (\($0))" } ?? "")
+                + (manager.proxyAddress.map { " · \($0)" } ?? "")
         case .reconnecting:
             state = "Reconnecting…"
         case .disconnected:
@@ -673,26 +803,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.setAccessibilityLabel(summary)
     }
 
-    /// Flags a direct IP identical to the exit IP: usually means traffic
-    /// isn't leaving through the tunnel. Stated, not alarmed — a WireGuard
-    /// endpoint on your own network legitimately shares your public IP.
-    private func directIPTitle() -> String? {
-        guard let ip = manager.directIP else { return nil }
-        if let exit = manager.exitIP, exit == ip {
-            return "Direct IP: \(ip) · same as exit IP"
-        }
-        return "Direct IP: \(ip)"
-    }
-
-    /// "Exit IP: 1.2.3.4 · 230ms" — latency is the full request round trip
-    /// through the proxy and tunnel. Copying still copies only the IP.
-    private func exitIPTitle() -> String? {
-        guard let ip = manager.exitIP else { return nil }
-        if let ms = manager.exitIPLatencyMs {
-            return "Exit IP: \(ip) · \(ms)ms"
-        }
-        return "Exit IP: \(ip)"
-    }
+    // MARK: - Formatting
 
     private func versionLine() -> String {
         guard let usage = manager.resourceUsage else { return wireproxyVersionText }
@@ -704,23 +815,58 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return parts.joined(separator: " · ")
     }
 
-    private func statsLine(_ stats: TunnelStats) -> String {
-        let handshake: String
-        if let last = stats.lastHandshake {
-            let age = max(0, Int(-last.timeIntervalSinceNow))
-            if age < 60 {
-                handshake = "Handshake \(age)s ago"
-            } else if age < 3600 {
-                handshake = "Handshake \(age / 60)m ago"
-            } else {
-                handshake = "Handshake \(age / 3600)h \((age % 3600) / 60)m ago"
-            }
-        } else {
-            handshake = "No handshake yet"
+    private func handshakeText(_ stats: TunnelStats) -> String {
+        guard let last = stats.lastHandshake else { return "none yet" }
+        let age = max(0, Int(-last.timeIntervalSinceNow))
+        if age < 60 { return "\(age)s ago" }
+        if age < 3600 { return "\(age / 60)m ago" }
+        return "\(age / 3600)h \((age % 3600) / 60)m ago"
+    }
+
+    private func rateText(_ bytesPerSecond: Double) -> String {
+        rateFormatter.string(fromByteCount: Int64(bytesPerSecond)) + "/s"
+    }
+
+    /// "🇳🇱 Amsterdam · Example Net": flag and city, then the provider without
+    /// its AS number, shortened so a long name can't stretch the menu.
+    private func locationText(_ location: ExitLocation) -> String? {
+        let place = [flagEmoji(location.countryCode), location.city ?? countryName(location.countryCode)]
+            .compactMap { $0 }.joined(separator: " ")
+        var parts = place.isEmpty ? [] : [place]
+        if let provider = location.provider.map(providerName), !provider.isEmpty {
+            parts.append(provider.count > 28 ? String(provider.prefix(27)) + "…" : provider)
         }
-        let down = transferFormatter.string(fromByteCount: stats.rxBytes)
-        let up = transferFormatter.string(fromByteCount: stats.txBytes)
-        return "\(handshake) · ▼ \(down) ▲ \(up)"
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// The row's tooltip: everything known, unabridged.
+    private func locationDetail(_ location: ExitLocation) -> String {
+        var place: [String] = []
+        for part in [location.city, location.region, countryName(location.countryCode)].compactMap({ $0 })
+        where !place.contains(part) {  // city-states repeat themselves
+            place.append(part)
+        }
+        return ([place.joined(separator: ", "), location.provider ?? ""].filter { !$0.isEmpty })
+            .joined(separator: " · ")
+    }
+
+    /// "AS64500 Example Net" → "Example Net".
+    private func providerName(_ org: String) -> String {
+        guard org.hasPrefix("AS"), let space = org.firstIndex(of: " "),
+              org[org.index(org.startIndex, offsetBy: 2)..<space].allSatisfy(\.isNumber) else { return org }
+        return String(org[org.index(after: space)...])
+    }
+
+    /// Regional-indicator pair for an ISO country code: "NL" → 🇳🇱.
+    private func flagEmoji(_ code: String?) -> String? {
+        guard let code, code.count == 2,
+              code.unicodeScalars.allSatisfy({ ("A"..."Z").contains($0) }) else { return nil }
+        let scalars = code.unicodeScalars.compactMap { UnicodeScalar(0x1F1E6 + $0.value - 65) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    private func countryName(_ code: String?) -> String? {
+        code.flatMap { Locale.current.localizedString(forRegionCode: $0) }
     }
 
     // MARK: - Elapsed Time
@@ -773,7 +919,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Dialogs can't run while the menu is tracking, which it can be: the
+    /// header's toggle acts without closing the menu. Close it, and present
+    /// once tracking has ended (the run loop is back in its default mode).
+    private func whenMenuClosed(_ present: @escaping @MainActor @Sendable () -> Void) {
+        guard isMenuOpen else { present(); return }
+        menu.cancelTracking()
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated { present() }
+        }
+    }
+
     private func showPortConflictAlert(_ address: String) {
+        whenMenuClosed { [weak self] in self?.presentPortConflictAlert(address) }
+    }
+
+    private func presentPortConflictAlert(_ address: String) {
         let alert = NSAlert()
         alert.messageText = "Port Already in Use"
         alert.informativeText = "\(address) is occupied by another process — likely a wireproxy that didn't shut down cleanly."
@@ -817,13 +978,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func showAlert(_ title: String, _ message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        activate()
-        alert.runModal()
+        whenMenuClosed { [weak self] in
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            self?.activate()
+            alert.runModal()
+        }
     }
 
     private enum ConfigIssue {
@@ -1291,6 +1454,54 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return .missingBindAddress(proxySections[0])
         }
         return nil
+    }
+
+    /// The first peer's endpoint host, how many more peers there are, and
+    /// whether CheckAlive is set — from the WireGuard file: the referenced
+    /// original for a companion, which is where wireproxy reads CheckAlive.
+    private func tunnelConfigInfo(for url: URL) -> TunnelConfigInfo {
+        let wgURL = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
+        guard let content = try? String(contentsOf: wgURL, encoding: .utf8) else { return TunnelConfigInfo() }
+
+        var info = TunnelConfigInfo()
+        info.isCompanion = wgURL != url
+        var peers = 0
+        var section = ""
+        for rawLine in content.components(separatedBy: .newlines) {
+            var line = rawLine
+            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
+                line = String(line[..<comment])
+            }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
+                if section == "peer" { peers += 1 }
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
+            let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if section == "peer", key == "endpoint", info.server == nil, !value.isEmpty {
+                info.server = Self.endpointHost(value)
+            } else if section == "interface", key == "checkalive", !value.isEmpty {
+                info.checkAlive = true
+            }
+        }
+        info.extraPeers = max(0, peers - 1)
+        return info
+    }
+
+    /// "vpn.example.com:51820" → "vpn.example.com"; "[2001:db8::1]:51820" → "2001:db8::1".
+    private static func endpointHost(_ endpoint: String) -> String {
+        if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") {
+            return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close])
+        }
+        if endpoint.filter({ $0 == ":" }).count == 1, let colon = endpoint.firstIndex(of: ":") {
+            return String(endpoint[..<colon])
+        }
+        return endpoint
     }
 
     /// Section-aware INI walk so commented-out keys don't count.

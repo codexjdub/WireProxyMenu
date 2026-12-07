@@ -19,6 +19,19 @@ struct ResourceUsage {
     var residentBytes: Int64
 }
 
+/// Where the exit IP is, per ipinfo.io.
+struct ExitLocation {
+    var city: String?
+    var region: String?
+    var countryCode: String?  // ISO 3166-1 alpha-2, uppercased
+    var provider: String?     // e.g. "AS64500 Example Net"
+}
+
+struct TunnelRates {
+    var rxPerSecond: Double
+    var txPerSecond: Double
+}
+
 @MainActor
 class WireproxyManager {
     var configURL: URL?
@@ -36,6 +49,7 @@ class WireproxyManager {
     private(set) var tunnelHealthy: Bool?
     private(set) var exitIP: String?
     private(set) var exitIPLatencyMs: Int?
+    private(set) var exitLocation: ExitLocation?
     private(set) var exitIPFetching = false
     private(set) var directIP: String?
     private(set) var directIPFetching = false
@@ -45,6 +59,15 @@ class WireproxyManager {
     private(set) var handshakeMissing = false
     private(set) var resourceUsage: ResourceUsage?
     private var lastCPUSample: (time: Date, cpuNanos: Double)?
+    /// Download/upload rates between the last two /metrics samples. Samples
+    /// are only taken while the menu is open (each 1s tick), so rates older
+    /// than a few seconds date from an earlier opening: reported as nil.
+    var tunnelRates: TunnelRates? {
+        guard let rates = lastRates, Date().timeIntervalSince(rates.at) < 3 else { return nil }
+        return rates.value
+    }
+    private var lastRates: (at: Date, value: TunnelRates)?
+    private var lastStatsSample: (at: Date, rx: Int64, tx: Int64)?
     private var healthPort: UInt16?
     private var healthTask: Task<Void, Never>?
     private var exitIPTask: Task<Void, Never>?
@@ -308,8 +331,11 @@ class WireproxyManager {
         tunnelHealthy = nil
         exitIP = nil
         exitIPLatencyMs = nil
+        exitLocation = nil
         exitIPFetching = false
         tunnelStats = nil
+        lastRates = nil
+        lastStatsSample = nil
         resourceUsage = nil
         lastCPUSample = nil
     }
@@ -401,12 +427,30 @@ class WireproxyManager {
                   let text = String(data: data, encoding: .utf8) else { return }
             guard let self, !Task.isCancelled else { return }
             guard case .connected = self.state else { return }
-            self.tunnelStats = Self.parseTunnelStats(text)
-            if self.tunnelStats?.lastHandshake != nil {
+            let stats = Self.parseTunnelStats(text)
+            self.recordRates(stats)
+            self.tunnelStats = stats
+            if stats.lastHandshake != nil {
                 self.handshakeMissing = false
             }
             self.onStateChange?()
         }
+    }
+
+    /// Rates from the byte counters' change since the previous sample. A
+    /// sample after a gap (the menu was closed) or a counter reset only
+    /// re-baselines.
+    private func recordRates(_ stats: TunnelStats) {
+        let now = Date()
+        if let last = lastStatsSample {
+            let wall = now.timeIntervalSince(last.at)
+            let rx = stats.rxBytes - last.rx
+            let tx = stats.txBytes - last.tx
+            if wall > 0.2, wall < 5, rx >= 0, tx >= 0 {
+                lastRates = (now, TunnelRates(rxPerSecond: Double(rx) / wall, txPerSecond: Double(tx) / wall))
+            }
+        }
+        lastStatsSample = (now, stats.rxBytes, stats.txBytes)
     }
 
     /// wireproxy's /metrics is WireGuard's UAPI dump (secrets redacted):
@@ -480,6 +524,7 @@ class WireproxyManager {
         exitIPTask?.cancel()
         exitIP = nil
         exitIPLatencyMs = nil
+        exitLocation = nil
         exitIPFetching = false
         // SNI proxies can't tunnel arbitrary requests.
         guard proxyKind == "socks5" || proxyKind == "http",
@@ -506,6 +551,7 @@ class WireproxyManager {
                     guard !Task.isCancelled, case .connected = self.state else { return }
                     self.exitIP = result.ip
                     self.exitIPLatencyMs = result.latencyMs
+                    self.exitLocation = result.location
                     self.exitIPFetching = false
                     self.onStateChange?()
                     return
@@ -546,7 +592,7 @@ class WireproxyManager {
         }
     }
 
-    private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int)? {
+    private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int, location: ExitLocation?)? {
         let proxy: [AnyHashable: Any]
         if socks {
             proxy = [
@@ -561,7 +607,33 @@ class WireproxyManager {
                 kCFNetworkProxiesHTTPSPort as String: port,
             ]
         }
-        return await fetchPublicIP(proxyDictionary: proxy)
+        // ipinfo.io returns the IP and where it is in one request; ipify (IP
+        // only) is the fallback when ipinfo is unreachable or rate-limited.
+        if let info = await fetchIPInfo(proxyDictionary: proxy) { return info }
+        return await fetchPublicIP(proxyDictionary: proxy).map { ($0.ip, $0.latencyMs, nil) }
+    }
+
+    private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int, location: ExitLocation?)? {
+        let session = oneShotSession(proxyDictionary)
+        defer { session.finishTasksAndInvalidate() }
+        guard let url = URL(string: "https://ipinfo.io/json") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let started = Date()
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let info = try? JSONDecoder().decode(IPInfoResponse.self, from: data),
+              isIPLiteral(info.ip) else { return nil }
+        let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+
+        func clean(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+            return value
+        }
+        let location = ExitLocation(city: clean(info.city), region: clean(info.region),
+                                    countryCode: clean(info.country)?.uppercased(), provider: clean(info.org))
+        return (info.ip, latencyMs, location)
     }
 
     /// Every proxy type explicitly disabled, rather than relying on how an
@@ -577,10 +649,7 @@ class WireproxyManager {
 
     /// Pass `noProxyDictionary` for a deliberately unproxied fetch.
     private static func fetchPublicIP(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int)? {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        config.connectionProxyDictionary = proxyDictionary
-        let session = URLSession(configuration: config)
+        let session = oneShotSession(proxyDictionary)
         defer { session.finishTasksAndInvalidate() }
 
         let started = Date()
@@ -591,14 +660,23 @@ class WireproxyManager {
                   .trimmingCharacters(in: .whitespacesAndNewlines),
               !ip.isEmpty, ip.count <= 45 else { return nil }
         let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+        guard isIPLiteral(ip) else { return nil }
+        return (ip, latencyMs)
+    }
 
-        // Only ever display an actual IP literal, never response junk.
+    /// Only ever display an actual IP literal, never response junk.
+    private static func isIPLiteral(_ text: String) -> Bool {
+        guard text.count <= 45 else { return false }
         var v4 = in_addr()
         var v6 = in6_addr()
-        guard inet_pton(AF_INET, ip, &v4) == 1 || inet_pton(AF_INET6, ip, &v6) == 1 else {
-            return nil
-        }
-        return (ip, latencyMs)
+        return inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
+    }
+
+    private static func oneShotSession(_ proxyDictionary: [AnyHashable: Any]) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.connectionProxyDictionary = proxyDictionary
+        return URLSession(configuration: config)
     }
 
     /// The preferred port if it's free, else the next free port above it
@@ -699,6 +777,15 @@ class WireproxyManager {
         }
         return addresses
     }
+}
+
+/// The fields of ipinfo.io's JSON that the menu uses.
+private struct IPInfoResponse: Decodable {
+    let ip: String
+    let city: String?
+    let region: String?
+    let country: String?
+    let org: String?
 }
 
 /// Rolling tail of process output, appendable from the pipe's readability

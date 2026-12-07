@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Redesigned menu, in the style of the system's Wi-Fi and Bluetooth menus.
+  A header shows the app icon, the connection status with a colored dot,
+  and an on/off switch that replaces the Connect/Disconnect row. The menu
+  stays open when you flip it, so you can watch it connect
+- Information is grouped under Connection (proxy, exit IP, location,
+  direct IP) and Tunnel (server, handshake, health, traffic, speed)
+  headings, as label/value rows aligned in two columns. The sections show
+  only while connected
+- Saved configs are listed directly in the menu instead of under a
+  Profiles submenu; click one to switch. The active config's submenu has
+  Show in Finder and Remove from List…, replacing the Config row and
+  Remove Active Profile
+- "Load Config…" / "Change Config…" is now "Open Config…" (⌘O)
+- Info rows draw at full strength: macOS 27 dims disabled menu rows whatever
+  their colors, so they are now enabled rows that do nothing when clicked
+- Alerts that come up while the menu is open (such as a port conflict
+  after turning the switch on) close the menu first
+
+### Added
+- The app's own version, as a row above wireproxy's
+- **Location**: the exit IP's country flag, city, and provider, from
+  ipinfo.io queried through the tunnel (it sees only the exit IP). Falls
+  back to ipify, without a location, if ipinfo is unreachable
+- **Server**: the first peer's endpoint host, with a count of any other
+  peers; click to copy
+- **Health**: OK, Tunnel down, or Not monitored, from CheckAlive, with a
+  tooltip on how to enable it
+- **Speed**: current download and upload rates while the menu is open,
+  from the same per-second stats as Traffic
+- ⌘K connects or disconnects while the menu is open
+- The header's switch works with VoiceOver
+
 ## [1.6.3] - 2026-12-06
 
 ### Changed

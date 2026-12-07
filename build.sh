@@ -34,6 +34,7 @@ swiftc \
   "$SRC_DIR/main.swift" \
   "$SRC_DIR/AppDelegate.swift" \
   "$SRC_DIR/StatusBarController.swift" \
+  "$SRC_DIR/MenuHeaderView.swift" \
   "$SRC_DIR/WireproxyManager.swift"
 
 echo "→ Copying icons..."
