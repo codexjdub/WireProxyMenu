@@ -229,4 +229,4 @@ Initial release.
 [1.2.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.2.0
 [1.1.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.1.0
 [1.0.1]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.0.1
-[1.0.0]: https://github.com/codexjdub/WireProxyMenu/commit/03b0ce6
+[1.0.0]: https://github.com/codexjdub/WireProxyMenu/tree/v1.0.0
