@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-06
+
 ### Changed
 - About 4–5 MB less memory: the app no longer loads SwiftUI, which it used
   only to host an empty Settings scene. A hidden Edit menu keeps ⌘C/⌘V/⌘A
@@ -267,7 +269,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.3...HEAD
+[1.6.3]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.3
 [1.6.2]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.2
 [1.6.1]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.1
 [1.6.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.0
