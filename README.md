@@ -7,7 +7,7 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" width="411" alt="The WireProxyMenu menu while connected: a header with the connection status, uptime and an on/off switch; a Connection section with the proxy address and type, exit IP with latency, exit location and provider, and direct IP; a Tunnel section with the server, last handshake, health, traffic and speed; the list of saved configs; and the app and wireproxy versions with wireproxy's CPU and memory use">
+    <img src="docs/screenshot-light.png" width="567" alt="The WireProxyMenu menu while connected: a header with the connection status, uptime and an on/off switch; a Connection section with the proxy address and type, the apps using it, the system proxy setting, and the exit and direct IPs each with its location, provider and UTC offset; a Tunnel section with the server and its address, DNS, last handshake, health, traffic, speed and reconnects; the list of saved configs; and the app and wireproxy versions with wireproxy's CPU and memory use">
   </picture>
 </p>
 
@@ -18,8 +18,10 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 - Keeps a list of your configs; switch between them in one click
 - Shows the proxy address and connection time
 - Shows your exit IP — fetched through the tunnel itself, with latency — next to your direct IP, so traffic leaking outside the tunnel is obvious at a glance
-- Shows where your traffic exits: country, city, and provider
-- Live tunnel stats while the menu is open: server, last handshake, health, traffic and speed in and out, and wireproxy's CPU and memory use
+- Shows where both addresses are: country, city, provider, and UTC offset — and notes when the exit's time zone differs from your Mac's, which sites can use to spot a VPN
+- Shows which apps are using the proxy right now, and whether macOS's own proxy settings point at it
+- Warns when the proxy is reachable from other devices on your network (and has no password), and when your config has no DNS server, so name lookups bypass the tunnel
+- Live tunnel stats while the menu is open: server and its address, DNS, last handshake, health, traffic and speed in and out, reconnects since launch, and wireproxy's CPU and memory use
 - Flags a dead tunnel, or one that never completed a handshake (see [Tunnel health](#tunnel-health))
 - Re-checks the connection after waking from sleep and on network changes
 - Adds the proxy section to plain WireGuard configs for you — in the file, or in a companion file that leaves your config untouched (see [Config format](#config-format))
@@ -93,7 +95,9 @@ A few seconds after connecting, the menu also shows your exit IP — the public 
 
 Every config you open is listed under **Configs**; click one to switch to it. The active config (checked) has a submenu with **Show in Finder** and **Remove from List…**.
 
-The exit location comes from [ipinfo.io](https://ipinfo.io), queried through the tunnel, so it sees only the exit IP, never your own address. The direct IP comes from [ipify](https://www.ipify.org).
+The exit IP and its location come from [ipinfo.io](https://ipinfo.io), queried through the tunnel, so it sees only the exit IP, never your own address. The direct IP and its location come from [GeoJS](https://www.geojs.io), with [ipify](https://www.ipify.org) as a fallback, so no single service sees both addresses. Locations are database estimates of where an address is registered, not where a server physically sits.
+
+**Used by** lists the apps on this Mac with connections open to the proxy (checked only while the menu is open). **System proxy** shows whether macOS's proxy settings — which Safari and many apps follow — point at this proxy; when they're off, only apps you configure yourself use the tunnel.
 
 ## Tunnel health
 
@@ -112,6 +116,8 @@ Your `.conf` file must be a valid WireGuard config with a wireproxy proxy sectio
 
 - **Add to This File** writes the section into your config. Simplest, but the file will no longer import into standard WireGuard clients (they reject wireproxy's extra sections).
 - **Keep File Untouched** stores the proxy settings in a small companion file managed by the app (in `~/Library/Application Support/WireProxyMenu/`), which references your original via wireproxy's `WGConfig` include. Your original keeps working everywhere, and edits to it are picked up automatically on the next connect. Note: tunnel health monitoring (`CheckAlive`) isn't available this way, since wireproxy reads that setting from the original file.
+
+Keep a `DNS` line in `[Interface]`: without one, wireproxy looks up site names with your Mac's own DNS, outside the tunnel, and the menu's DNS row turns orange. Keep `BindAddress` on `127.0.0.1` unless other devices should use the proxy; if they should, set a `Username` and `Password` in the proxy section.
 
 Example:
 

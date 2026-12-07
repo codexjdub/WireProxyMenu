@@ -12,6 +12,9 @@ struct TunnelStats {
     var lastHandshake: Date?  // nil = no handshake completed yet
     var rxBytes: Int64
     var txBytes: Int64
+    /// Each peer's current endpoint ("203.0.113.9:51820"), keyed by its
+    /// public key in hex, as the UAPI dump lists them.
+    var endpoints: [String: String] = [:]
 }
 
 struct ResourceUsage {
@@ -19,12 +22,28 @@ struct ResourceUsage {
     var residentBytes: Int64
 }
 
-/// Where the exit IP is, per ipinfo.io.
-struct ExitLocation {
+/// Where an IP address is: ipinfo.io for the exit IP, GeoJS for the direct one.
+struct IPLocation {
     var city: String?
     var region: String?
     var countryCode: String?  // ISO 3166-1 alpha-2, uppercased
-    var provider: String?     // e.g. "AS64500 Example Net"
+    var provider: String?     // e.g. "AS64500 Example Net" or "Example Net"
+    var timeZone: String?     // IANA identifier, e.g. "Europe/Amsterdam"
+}
+
+/// An app on this Mac with connections open to the proxy.
+struct ProxyClientApp: Sendable {
+    let name: String
+    let connections: Int
+}
+
+/// What macOS's own proxy settings point at — the settings Safari and
+/// most apps follow.
+enum SystemProxyStatus {
+    case off
+    case thisProxy
+    case other(String)   // "host:port"
+    case autoConfig      // PAC file or auto-discovery; not evaluated
 }
 
 struct TunnelRates {
@@ -41,6 +60,8 @@ class WireproxyManager {
 
     private(set) var proxyAddress: String?
     private(set) var proxyKind: String?  // "socks5" | "http" | "sni"
+    /// Every proxy section's BindAddress in the running config.
+    private(set) var proxyEndpoints: [(section: String, address: String)] = []
     private(set) var state: ManagerState = .disconnected
     /// When the pending reconnect attempt launches (for the menu's countdown).
     private(set) var reconnectAt: Date?
@@ -49,10 +70,19 @@ class WireproxyManager {
     private(set) var tunnelHealthy: Bool?
     private(set) var exitIP: String?
     private(set) var exitIPLatencyMs: Int?
-    private(set) var exitLocation: ExitLocation?
+    private(set) var exitLocation: IPLocation?
     private(set) var exitIPFetching = false
     private(set) var directIP: String?
+    private(set) var directLocation: IPLocation?
     private(set) var directIPFetching = false
+    /// Apps connected to the proxy; nil until the first scan. Scanned only
+    /// while the menu is open.
+    private(set) var proxyClients: [ProxyClientApp]?
+    private var clientsTask: Task<Void, Never>?
+    /// Unexpected wireproxy exits since launch (each one starts a
+    /// reconnect; a failed retry of the same outage isn't counted again).
+    private(set) var reconnectCount = 0
+    private(set) var lastDropAt: Date?
     private(set) var tunnelStats: TunnelStats?
     /// True when the tunnel has completed no handshake well after launch —
     /// a near-certain sign of a wrong endpoint/key or blocked UDP.
@@ -109,6 +139,7 @@ class WireproxyManager {
         stopProbes()
         terminateProcess()
         proxyAddress = nil
+        proxyEndpoints = []
         state = .disconnected
         onStateChange?()
     }
@@ -133,6 +164,7 @@ class WireproxyManager {
         intentionallyStopped = true
         stopProbes()
         proxyAddress = nil
+        proxyEndpoints = []
         state = .disconnected
         onStateChange?()
         proc.terminate()
@@ -193,6 +225,7 @@ class WireproxyManager {
             ?? proxies.first
         proxyAddress = preferred?.address
         proxyKind = preferred?.section
+        proxyEndpoints = proxies
 
         let proc = Process()
         proc.executableURL = binaryURL
@@ -251,6 +284,7 @@ class WireproxyManager {
                 let ranBriefly = Date().timeIntervalSince(launchDate) < 3
                 if status != 0, ranBriefly, attempt >= 2 {
                     self.proxyAddress = nil
+                    self.proxyEndpoints = []
                     self.state = .disconnected
                     self.onStateChange?()
                     let stderr = stderrBuffer.text
@@ -262,6 +296,11 @@ class WireproxyManager {
                     return
                 }
 
+                // A new outage, not a retry of the current one failing again.
+                if attempt == 0 || !ranBriefly {
+                    self.reconnectCount += 1
+                    self.lastDropAt = Date()
+                }
                 // A crash after a stable run restarts backoff from the beginning.
                 self.scheduleReconnect(attempt: ranBriefly ? attempt : 0)
             }
@@ -281,6 +320,7 @@ class WireproxyManager {
             startHandshakeWatch()
         } catch {
             proxyAddress = nil
+        proxyEndpoints = []
             state = .disconnected
             onStateChange?()
             onFatalError?("wireproxy Couldn't Start", error.localizedDescription)
@@ -322,7 +362,11 @@ class WireproxyManager {
         directIPTask?.cancel()
         directIPTask = nil
         directIP = nil
+        directLocation = nil
         directIPFetching = false
+        clientsTask?.cancel()
+        clientsTask = nil
+        proxyClients = nil
         statsTask?.cancel()
         statsTask = nil
         handshakeTask?.cancel()
@@ -454,18 +498,23 @@ class WireproxyManager {
     }
 
     /// wireproxy's /metrics is WireGuard's UAPI dump (secrets redacted):
-    /// key=value lines, one block per peer.
-    private static func parseTunnelStats(_ text: String) -> TunnelStats {
+    /// key=value lines, one block per peer, each starting with public_key.
+    static func parseTunnelStats(_ text: String) -> TunnelStats {
         var latestHandshake: Int64 = 0
         var rx: Int64 = 0
         var tx: Int64 = 0
+        var endpoints: [String: String] = [:]
+        var peer: String?
         for line in text.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2, let value = Int64(parts[1]) else { continue }
+            guard parts.count == 2 else { continue }
+            let value = String(parts[1])
             switch parts[0] {
-            case "last_handshake_time_sec": latestHandshake = max(latestHandshake, value)
-            case "rx_bytes":                rx += value
-            case "tx_bytes":                tx += value
+            case "public_key":              peer = value
+            case "endpoint":                if let peer { endpoints[peer] = value }
+            case "last_handshake_time_sec": latestHandshake = max(latestHandshake, Int64(value) ?? 0)
+            case "rx_bytes":                rx += Int64(value) ?? 0
+            case "tx_bytes":                tx += Int64(value) ?? 0
             default: break
             }
         }
@@ -474,8 +523,172 @@ class WireproxyManager {
                 ? Date(timeIntervalSince1970: TimeInterval(latestHandshake))
                 : nil,
             rxBytes: rx,
-            txBytes: tx
+            txBytes: tx,
+            endpoints: endpoints
         )
+    }
+
+    // MARK: - Proxy clients & system proxy
+
+    /// Scan for apps connected to the proxy, off the main thread. Called on
+    /// menu open and every few seconds while it's open — never in the
+    /// background.
+    func refreshProxyClients() {
+        guard case .connected = state, clientsTask == nil else { return }
+        let ports = Set(proxyEndpoints.compactMap { Self.port(of: $0.address) })
+        guard !ports.isEmpty else { return }
+        // Our own probes go through the proxy; wireproxy holds the far ends.
+        let excluded = Set([getpid()] + [process?.processIdentifier].compactMap { $0 })
+        clientsTask = Task { [weak self] in
+            let apps = await Task.detached(priority: .utility) {
+                Self.scanProxyClients(ports: ports, excluding: excluded)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.clientsTask = nil
+            guard case .connected = self.state else { return }
+            self.proxyClients = apps
+            self.onStateChange?()
+        }
+    }
+
+    /// Established TCP connections from this user's processes to a proxy
+    /// port on this Mac, grouped by app (helpers count toward the app whose
+    /// bundle contains them). libproc only; no lsof subprocess. Processes
+    /// of other users can't be inspected and are skipped.
+    nonisolated static func scanProxyClients(ports: Set<UInt16>, excluding: Set<pid_t>) -> [ProxyClientApp] {
+        let local = localAddresses()
+        let pidCount = proc_listallpids(nil, 0)
+        guard pidCount > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(pidCount) + 64)
+        let filled = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard filled > 0 else { return [] }
+
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+        var byApp: [String: Int] = [:]
+        for pid in pids.prefix(Int(filled)) where pid > 0 && !excluding.contains(pid) {
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard needed > 0 else { continue }  // gone, or not ours to inspect
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / fdStride + 16)
+            let used = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+            guard used > 0 else { continue }
+
+            var connections = 0
+            for fd in fds.prefix(Int(used) / fdStride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+                var info = socket_fdinfo()
+                guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, socketInfoSize) == socketInfoSize,
+                      info.psi.soi_kind == Int32(SOCKINFO_TCP) else { continue }
+                let tcp = info.psi.soi_proto.pri_tcp
+                guard tcp.tcpsi_state == Int32(TSI_S_ESTABLISHED) else { continue }
+                let ini = tcp.tcpsi_ini
+                let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
+                guard ports.contains(port) else { continue }
+                // Only connections to this Mac: a server elsewhere on the same
+                // port number isn't our proxy.
+                var remote = Data()
+                if ini.insi_vflag & UInt8(INI_IPV4) != 0 {
+                    var v4 = ini.insi_faddr.ina_46.i46a_addr4
+                    remote = withUnsafeBytes(of: &v4) { Data($0) }
+                } else {
+                    var v6 = ini.insi_faddr.ina_6
+                    remote = withUnsafeBytes(of: &v6) { Data($0) }
+                }
+                let loopbackV4 = remote.count == 4 && remote.first == 127
+                guard loopbackV4 || local.contains(remote) else { continue }
+                connections += 1
+            }
+            if connections > 0 { byApp[appName(for: pid), default: 0] += connections }
+        }
+        return byApp.map { ProxyClientApp(name: $0.key, connections: $0.value) }
+            .sorted { $0.connections != $1.connections ? $0.connections > $1.connections : $0.name < $1.name }
+    }
+
+    /// This Mac's interface addresses as raw bytes (4 for IPv4, 16 for IPv6).
+    nonisolated private static func localAddresses() -> Set<Data> {
+        var result: Set<Data> = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return result }
+        defer { freeifaddrs(list) }
+        var cursor = list
+        while let entry = cursor {
+            if let addr = entry.pointee.ifa_addr {
+                switch Int32(addr.pointee.sa_family) {
+                case AF_INET:
+                    var v4 = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    result.insert(withUnsafeBytes(of: &v4) { Data($0) })
+                case AF_INET6:
+                    var v6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    result.insert(withUnsafeBytes(of: &v6) { Data($0) })
+                default: break
+                }
+            }
+            cursor = entry.pointee.ifa_next
+        }
+        return result
+    }
+
+    /// The outermost app bundle in the process's path ("Google Chrome" for
+    /// its helpers), else the executable's name ("curl").
+    nonisolated private static func appName(for pid: pid_t) -> String {
+        var buffer = [UInt8](repeating: 0, count: 4096)  // PROC_PIDPATHINFO_MAXSIZE
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return "pid \(pid)" }
+        let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
+        if let bundle = path.split(separator: "/").first(where: { $0.hasSuffix(".app") }) {
+            return String(bundle.dropLast(4))
+        }
+        return (path as NSString).lastPathComponent
+    }
+
+    /// Read on menu open; cheap (an in-memory dictionary from configd).
+    func systemProxyStatus() -> SystemProxyStatus {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return .off }
+        func flag(_ key: CFString) -> Bool { (settings[key as String] as? NSNumber)?.boolValue == true }
+
+        let ours = proxyEndpoints.compactMap { entry -> (section: String, host: String, port: Int)? in
+            guard let port = Self.port(of: entry.address) else { return nil }
+            return (entry.section, Self.host(of: entry.address), Int(port))
+        }
+        let kinds: [(enable: CFString, host: CFString, port: CFString, section: String)] = [
+            (kCFNetworkProxiesSOCKSEnable, kCFNetworkProxiesSOCKSProxy, kCFNetworkProxiesSOCKSPort, "socks5"),
+            (kCFNetworkProxiesHTTPSEnable, kCFNetworkProxiesHTTPSProxy, kCFNetworkProxiesHTTPSPort, "http"),
+            (kCFNetworkProxiesHTTPEnable, kCFNetworkProxiesHTTPProxy, kCFNetworkProxiesHTTPPort, "http"),
+        ]
+        var other: String?
+        for kind in kinds where flag(kind.enable) {
+            guard let host = settings[kind.host as String] as? String,
+                  let port = (settings[kind.port as String] as? NSNumber)?.intValue else { continue }
+            let isOurs = ours.contains { proxy in
+                proxy.section == kind.section && proxy.port == port
+                    && (Self.isLoopbackHost(host) || host.caseInsensitiveCompare(proxy.host) == .orderedSame)
+            }
+            if isOurs { return .thisProxy }
+            other = other ?? "\(host):\(port)"
+        }
+        if let other { return .other(other) }
+        if flag(kCFNetworkProxiesProxyAutoConfigEnable)
+            || (settings["ProxyAutoDiscoveryEnable"] as? NSNumber)?.boolValue == true {
+            return .autoConfig
+        }
+        return .off
+    }
+
+    nonisolated static func port(of address: String) -> UInt16? {
+        guard let colon = address.lastIndex(of: ":") else { return nil }
+        return UInt16(address[address.index(after: colon)...])
+    }
+
+    /// "[::1]:1080" → "::1"; ":1080" → "" (all interfaces).
+    nonisolated static func host(of address: String) -> String {
+        guard let colon = address.lastIndex(of: ":") else { return address }
+        var host = String(address[..<colon])
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        return host
+    }
+
+    nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let host = host.lowercased()
+        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
     }
 
     /// Re-run the health poll and exit IP fetch immediately (e.g. from a
@@ -501,13 +714,15 @@ class WireproxyManager {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 5
                 var healthy: Bool?
+                var noCheckAlive = false
                 if let (data, response) = try? await Self.pollSession.data(for: request),
                    let http = response as? HTTPURLResponse {
                     let body = String(data: data, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     // Empty ping record means no CheckAlive in the config —
                     // /readyz is then always 200 and proves nothing.
-                    healthy = (body == "{}" || body == "null") ? nil : (http.statusCode == 200)
+                    noCheckAlive = body == "{}" || body == "null"
+                    healthy = noCheckAlive ? nil : (http.statusCode == 200)
                 }
                 guard let self, !Task.isCancelled else { return }
                 guard case .connected = self.state else { return }
@@ -515,6 +730,11 @@ class WireproxyManager {
                     self.tunnelHealthy = healthy
                     self.onStateChange?()
                 }
+                // wireproxy seeds the record with every CheckAlive address
+                // before it starts serving, so empty means none for the life
+                // of this process: polling on would be 2,880 wasted requests
+                // a day. Check Connection and wake still run one check.
+                if noCheckAlive { return }
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -567,6 +787,7 @@ class WireproxyManager {
     private func startDirectIPFetch() {
         directIPTask?.cancel()
         directIP = nil
+        directLocation = nil
         directIPFetching = false
         guard case .connected = state else { return }
         // Only worth showing next to an exit IP to compare against.
@@ -578,9 +799,10 @@ class WireproxyManager {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
                 guard let self, !Task.isCancelled else { return }
                 guard case .connected = self.state else { return }
-                if let result = await Self.fetchPublicIP(proxyDictionary: Self.noProxyDictionary) {
+                if let result = await Self.fetchDirectIP() {
                     guard !Task.isCancelled, case .connected = self.state else { return }
                     self.directIP = result.ip
+                    self.directLocation = result.location
                     self.directIPFetching = false
                     self.onStateChange?()
                     return
@@ -592,7 +814,7 @@ class WireproxyManager {
         }
     }
 
-    private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int, location: ExitLocation?)? {
+    private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
         let proxy: [AnyHashable: Any]
         if socks {
             proxy = [
@@ -613,7 +835,7 @@ class WireproxyManager {
         return await fetchPublicIP(proxyDictionary: proxy).map { ($0.ip, $0.latencyMs, nil) }
     }
 
-    private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int, location: ExitLocation?)? {
+    private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
         let session = oneShotSession(proxyDictionary)
         defer { session.finishTasksAndInvalidate() }
         guard let url = URL(string: "https://ipinfo.io/json") else { return nil }
@@ -627,13 +849,35 @@ class WireproxyManager {
               isIPLiteral(info.ip) else { return nil }
         let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
 
-        func clean(_ value: String?) -> String? {
-            guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
-            return value
-        }
-        let location = ExitLocation(city: clean(info.city), region: clean(info.region),
-                                    countryCode: clean(info.country)?.uppercased(), provider: clean(info.org))
+        let location = IPLocation(city: clean(info.city), region: clean(info.region),
+                                  countryCode: clean(info.country)?.uppercased(), provider: clean(info.org),
+                                  timeZone: clean(info.timezone))
         return (info.ip, latencyMs, location)
+    }
+
+    /// The direct IP and where it is, from GeoJS rather than ipinfo, so that
+    /// no one service sees both this Mac's address and the exit address
+    /// (which, seconds apart from the same app, it could link). Its IPv4-only
+    /// host keeps the answer comparable with the exit IP; ipify is the fallback.
+    private static func fetchDirectIP() async -> (ip: String, location: IPLocation?)? {
+        let session = oneShotSession(noProxyDictionary)
+        defer { session.finishTasksAndInvalidate() }
+        if let url = URL(string: "https://ipv4.geojs.io/v1/ip/geo.json"),
+           let (data, response) = try? await session.data(from: url),
+           (response as? HTTPURLResponse)?.statusCode == 200,
+           let geo = try? JSONDecoder().decode(GeoJSResponse.self, from: data),
+           isIPLiteral(geo.ip) {
+            let location = IPLocation(city: clean(geo.city), region: clean(geo.region),
+                                      countryCode: clean(geo.country_code)?.uppercased(),
+                                      provider: clean(geo.organization_name), timeZone: clean(geo.timezone))
+            return (geo.ip, location)
+        }
+        return await fetchPublicIP(proxyDictionary: noProxyDictionary).map { ($0.ip, nil) }
+    }
+
+    private static func clean(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        return value
     }
 
     /// Every proxy type explicitly disabled, rather than relying on how an
@@ -786,6 +1030,17 @@ private struct IPInfoResponse: Decodable {
     let region: String?
     let country: String?
     let org: String?
+    let timezone: String?
+}
+
+/// The fields of GeoJS's geo.json that the menu uses.
+private struct GeoJSResponse: Decodable {
+    let ip: String
+    let city: String?
+    let region: String?
+    let country_code: String?
+    let organization_name: String?
+    let timezone: String?
 }
 
 /// Rolling tail of process output, appendable from the pipe's readability

@@ -7,9 +7,15 @@ import UniformTypeIdentifiers
 /// (the referenced original for a companion) when it connects.
 private struct TunnelConfigInfo {
     var server: String?      // the first peer's endpoint host
+    var serverKeyHex: String? // that peer's public key, to find its live endpoint
     var extraPeers = 0
     var checkAlive = false   // wireproxy reads CheckAlive from this file too
+    var dns: [String] = []   // empty: wireproxy resolves with the Mac's own DNS
     var isCompanion = false
+    /// Proxy BindAddresses reachable from other devices (from the running
+    /// config's proxy sections), and whether any of them lacks a password.
+    var exposedAddresses: [String] = []
+    var exposedWithoutPassword = false
 }
 
 @MainActor
@@ -23,11 +29,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let header = MenuHeaderView()
     private var connectionSection: [NSMenuItem] = []
     private var tunnelSection: [NSMenuItem] = []
+    private var structuralItems: [NSMenuItem] = []  // section headers, separators, Check Connection
     private var proxyItem: NSMenuItem!
     private var exitIPItem: NSMenuItem!
     private var locationItem: NSMenuItem!
     private var directIPItem: NSMenuItem!
+    private var directLocationItem: NSMenuItem!
+    private var exposureItem: NSMenuItem!
+    private var usedByItem: NSMenuItem!
+    private var systemProxyItem: NSMenuItem!
     private var serverItem: NSMenuItem!
+    private var dnsItem: NSMenuItem!
+    private var reconnectsItem: NSMenuItem!
     private var handshakeItem: NSMenuItem!
     private var healthItem: NSMenuItem!
     private var trafficItem: NSMenuItem!
@@ -42,6 +55,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var connectedSince: Date?
     private var tunnelConfig = TunnelConfigInfo()
     private var menuUpdateTimer: Timer?
+    private var menuTicks = 0
+    private var systemProxy: SystemProxyStatus = .off
     private var wireproxyVersionText = "wireproxy"
     private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
@@ -89,11 +104,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return formatter
     }()
     /// Info rows align their values on one tab stop past the widest label.
+    /// Tab stops count from the margin, not the indent, so indented rows
+    /// (the Location under each IP) share it.
+    private static let rowIndent: CGFloat = 12
     private lazy var infoParagraph: NSParagraphStyle = {
-        let labels = ["Proxy", "Exit IP", "Location", "Direct IP", "Server", "Handshake", "Health", "Traffic", "Speed"]
-        let widest = labels.map { ($0 as NSString).size(withAttributes: [.font: menuFont]).width }.max() ?? 70
+        let labels = ["Proxy", "Used by", "System proxy", "Exit IP", "Direct IP", "Server", "DNS",
+                      "Handshake", "Health", "Traffic", "Speed", "Reconnects"]
+        let width = { (label: String) in (label as NSString).size(withAttributes: [.font: self.menuFont]).width }
+        let widest = max(labels.map(width).max() ?? 70, width("Location") + Self.rowIndent)
         let style = NSMutableParagraphStyle()
         style.tabStops = [NSTextTab(textAlignment: .left, location: ceil(widest) + 14)]
+        return style
+    }()
+    private lazy var indentedParagraph: NSParagraphStyle = {
+        let style = infoParagraph.mutableCopy() as! NSMutableParagraphStyle
+        style.firstLineHeadIndent = Self.rowIndent
         return style
     }()
 
@@ -170,22 +195,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         proxyItem = infoItem(#selector(copyProxyAddress), key: "c")
+        exposureItem = infoItem(nil)
+        usedByItem = infoItem(nil)
+        systemProxyItem = infoItem(nil)
         exitIPItem = infoItem(#selector(copyExitIP), key: "c", modifiers: [.command, .shift])
         locationItem = infoItem(nil)
         directIPItem = infoItem(#selector(copyDirectIP))
-        connectionSection = [sectionHeader("Connection"), proxyItem, exitIPItem, locationItem, directIPItem, .separator()]
+        // "Direct" is proxy jargon (PAC files' DIRECT): spell it out.
+        directIPItem.toolTip = "Your public IPv4 address when apps connect without the proxy. Compare it with the exit IP."
+        directLocationItem = infoItem(nil)
+        connectionSection = [sectionHeader("Connection"), proxyItem, exposureItem, usedByItem, systemProxyItem,
+                             exitIPItem, locationItem, directIPItem, directLocationItem, .separator()]
 
         serverItem = infoItem(#selector(copyServer))
+        dnsItem = infoItem(nil)
         handshakeItem = infoItem(nil)
         healthItem = infoItem(nil)
         trafficItem = infoItem(nil)
+        trafficItem.toolTip = "Data through the tunnel since this connection started, including encryption overhead."
         speedItem = infoItem(nil)
+        reconnectsItem = infoItem(nil)
+        reconnectsItem.toolTip = "Times wireproxy stopped unexpectedly and WireProxyMenu restarted it, since the app "
+            + "launched. Turning the switch off and on, or switching configs, doesn't count."
         let checkConnectionItem = NSMenuItem(title: "Check Connection", action: #selector(checkConnection), keyEquivalent: "r")
         checkConnectionItem.target = self
         setSymbol(checkConnectionItem, "arrow.clockwise")
-        tunnelSection = [sectionHeader("Tunnel"), serverItem, handshakeItem, healthItem, trafficItem, speedItem,
-                         checkConnectionItem, .separator()]
+        tunnelSection = [sectionHeader("Tunnel"), serverItem, dnsItem, handshakeItem, healthItem, trafficItem, speedItem,
+                         reconnectsItem, checkConnectionItem, .separator()]
         (connectionSection + tunnelSection).forEach(menu.addItem)
+        let dataRows: [NSMenuItem] = [proxyItem, exposureItem, usedByItem, systemProxyItem, exitIPItem, locationItem,
+                                      directIPItem, directLocationItem, serverItem, dnsItem, handshakeItem, healthItem,
+                                      trafficItem, speedItem, reconnectsItem]
+        structuralItems = (connectionSection + tunnelSection).filter { item in !dataRows.contains { $0 === item } }
 
         menu.addItem(sectionHeader("Configs"))
         openConfigItem = NSMenuItem(title: "Open Config…", action: #selector(loadConfig), keyEquivalent: "o")
@@ -224,21 +265,34 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // eventTracking mode, where a default-mode timer never fires.
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        menuTicks = 0
         manager.refreshTunnelStats()
         manager.sampleResourceUsage()
+        refreshSlowProbes()
         updateUI()
         // Defensive: an unbalanced menuWillOpen must not orphan a repeating
         // timer — the run loop would retain it firing forever.
         menuUpdateTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.manager.refreshTunnelStats()
-                self?.manager.sampleResourceUsage()
-                self?.updateUI()
+                guard let self else { return }
+                self.manager.refreshTunnelStats()
+                self.manager.sampleResourceUsage()
+                self.menuTicks += 1
+                if self.menuTicks % 3 == 0 { self.refreshSlowProbes() }
+                self.updateUI()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         menuUpdateTimer = timer
+    }
+
+    /// Checks too heavy for every tick (a process scan) or that rarely
+    /// change: on open, then every 3s while the menu stays open.
+    private func refreshSlowProbes() {
+        guard case .connected = manager.state else { return }
+        manager.refreshProxyClients()
+        systemProxy = manager.systemProxyStatus()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -552,15 +606,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     /// Grey label, value aligned on the shared tab stop. Also shows the row.
-    private func setInfo(_ item: NSMenuItem, _ label: String, _ value: String, color: NSColor = .labelColor) {
+    private func setInfo(_ item: NSMenuItem, _ label: String, _ value: String, color: NSColor = .labelColor,
+                         indented: Bool = false) {
+        let paragraph = indented ? indentedParagraph : infoParagraph
         let title = NSMutableAttributedString(string: label + "\t", attributes: [
-            .font: menuFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: infoParagraph,
+            .font: menuFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph,
         ])
         title.append(NSAttributedString(string: value, attributes: [
-            .font: tickingFont, .foregroundColor: color, .paragraphStyle: infoParagraph,
+            .font: tickingFont, .foregroundColor: color, .paragraphStyle: paragraph,
         ]))
-        item.attributedTitle = title
-        item.isHidden = false
+        setTitle(item, title)
+        setVisible(item, true)
+    }
+
+    /// An indented line without a label, under the row it qualifies.
+    private func setNote(_ item: NSMenuItem, _ text: String, color: NSColor) {
+        setTitle(item, NSAttributedString(string: text, attributes: [
+            .font: menuFont, .foregroundColor: color, .paragraphStyle: indentedParagraph,
+        ]))
+        setVisible(item, true)
+    }
+
+    // Menu items are touched only when something actually changes. NSMenu
+    // re-lays out on every change, and a row shown and re-hidden in one pass
+    // (a blanket "show all, hide the empty ones" each second did this) left
+    // hover tracking one row off from what's drawn below it.
+    private func setVisible(_ item: NSMenuItem, _ visible: Bool) {
+        if item.isHidden == visible { item.isHidden = !visible }
+    }
+
+    private func setTitle(_ item: NSMenuItem, _ title: NSAttributedString) {
+        if item.attributedTitle != title { item.attributedTitle = title }
+    }
+
+    private func setTip(_ item: NSMenuItem, _ tip: String?) {
+        if item.toolTip != tip { item.toolTip = tip }
     }
 
     private func sectionHeader(_ title: String) -> NSMenuItem {
@@ -578,9 +658,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// The footer's version rows: disabled, in the color menus use for
     /// disabled text, with fixed-width digits.
     private func setTickingInfo(_ item: NSMenuItem, _ text: String) {
-        item.attributedTitle = NSAttributedString(string: text, attributes: [
+        setTitle(item, NSAttributedString(string: text, attributes: [
             .font: tickingFont, .foregroundColor: NSColor.disabledControlTextColor,
-        ])
+        ]))
     }
 
     /// Where the system draws menu item icons (macOS 26 gives Quit one on its
@@ -656,7 +736,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                             ? "Reconnecting in \(remaining)s (attempt \(attempt))"
                             : "Reconnecting… (attempt \(attempt))", tone: .warning)
             updateIcon(connected: false)
-            (connectionSection + tunnelSection).forEach { $0.isHidden = true }
+            (connectionSection + tunnelSection).forEach { setVisible($0, false) }
             setTickingInfo(versionItem, wireproxyVersionText)
 
         case .disconnected:
@@ -665,7 +745,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             setHeaderStatus(manager.pendingRestart ? "Restarting…"
                             : manager.configURL == nil ? "No config — open one below" : "Disconnected", tone: .idle)
             updateIcon(connected: false)
-            (connectionSection + tunnelSection).forEach { $0.isHidden = true }
+            (connectionSection + tunnelSection).forEach { setVisible($0, false) }
             setTickingInfo(versionItem, wireproxyVersionText)
         }
 
@@ -687,13 +767,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// is still on its way say so rather than appearing later, which would
     /// make the open menu jump.
     private func updateConnectionRows() {
-        (connectionSection + tunnelSection).forEach { $0.isHidden = false }
+        structuralItems.forEach { setVisible($0, true) }
 
         if let addr = manager.proxyAddress {
             setInfo(proxyItem, "Proxy", addr + (proxyKindLabel.map { " · \($0)" } ?? ""))
         } else {
-            proxyItem.isHidden = true
+            setVisible(proxyItem, false)
         }
+        setExposureRow()
+        setUsedByRow()
+        setSystemProxyRow()
 
         // Latency is the full request round trip through the proxy and tunnel.
         if let ip = manager.exitIP {
@@ -701,18 +784,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else if manager.exitIPFetching {
             setInfo(exitIPItem, "Exit IP", "checking…", color: .secondaryLabelColor)
         } else {
-            exitIPItem.isHidden = true
+            setVisible(exitIPItem, false)
         }
-
-        if let location = manager.exitLocation, let text = locationText(location) {
-            setInfo(locationItem, "Location", text)
-            locationItem.toolTip = locationDetail(location)
-        } else if manager.exitIPFetching {
-            setInfo(locationItem, "Location", "checking…", color: .secondaryLabelColor)
-            locationItem.toolTip = nil
-        } else {
-            locationItem.isHidden = true
-        }
+        setLocationRow(locationItem, manager.exitLocation, fetching: manager.exitIPFetching,
+                       shown: !exitIPItem.isHidden, isExit: true)
 
         // A match usually means traffic isn't leaving through the tunnel.
         // Stated, not alarmed — an endpoint on your own network legitimately
@@ -722,14 +797,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else if manager.directIPFetching {
             setInfo(directIPItem, "Direct IP", "checking…", color: .secondaryLabelColor)
         } else {
-            directIPItem.isHidden = true
+            setVisible(directIPItem, false)
         }
+        setLocationRow(directLocationItem, manager.directLocation, fetching: manager.directIPFetching,
+                       shown: !directIPItem.isHidden, isExit: false)
 
         if let server = tunnelConfig.server {
-            setInfo(serverItem, "Server", server + (tunnelConfig.extraPeers > 0 ? " +\(tunnelConfig.extraPeers) more" : ""))
+            var value = server
+            // The address the name resolved to, from wireproxy's live peer state.
+            if let resolved = liveServerAddress(), resolved != server { value += " (\(resolved))" }
+            if tunnelConfig.extraPeers > 0 { value += " +\(tunnelConfig.extraPeers) more" }
+            setInfo(serverItem, "Server", value)
         } else {
-            serverItem.isHidden = true
+            setVisible(serverItem, false)
         }
+        setDNSRow()
 
         let stats = manager.tunnelStats
         if let stats {
@@ -750,6 +832,101 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             setInfo(speedItem, "Speed", "—", color: .secondaryLabelColor)
         }
+        if let last = manager.lastDropAt, manager.reconnectCount > 0 {
+            setInfo(reconnectsItem, "Reconnects", "\(manager.reconnectCount) · last \(ageText(last)) ago")
+        } else {
+            setInfo(reconnectsItem, "Reconnects", "None since launch", color: .secondaryLabelColor)
+        }
+    }
+
+    /// Indented under its IP: flag, city, provider, UTC offset — and for the
+    /// exit, the Mac's own offset when it differs (sites compare the two).
+    private func setLocationRow(_ item: NSMenuItem, _ location: IPLocation?, fetching: Bool, shown: Bool, isExit: Bool) {
+        guard shown else { setVisible(item, false); return }
+        if let location, let text = locationText(location, compareWithMac: isExit) {
+            setInfo(item, "Location", text, indented: true)
+            setTip(item, locationDetail(location, compareWithMac: isExit))
+        } else if fetching {
+            setInfo(item, "Location", "checking…", color: .secondaryLabelColor, indented: true)
+            setTip(item, nil)
+        } else {
+            setVisible(item, false)
+        }
+    }
+
+    /// A proxy bound beyond loopback lets other devices on the network use
+    /// the tunnel; without a password, anyone can.
+    private func setExposureRow() {
+        guard let first = tunnelConfig.exposedAddresses.first else { setVisible(exposureItem, false); return }
+        let noPassword = tunnelConfig.exposedWithoutPassword
+        setNote(exposureItem, "Open to your network" + (noPassword ? " · no password" : ""), color: .systemOrange)
+        let port = WireproxyManager.port(of: first).map { String($0) } ?? "1080"
+        setTip(exposureItem, "The proxy listens on \(tunnelConfig.exposedAddresses.joined(separator: ", ")), so other "
+            + "devices on your network can connect to it" + (noPassword ? " without a username or password" : "")
+            + " and use your tunnel. To keep it to this Mac, set BindAddress = 127.0.0.1:\(port)"
+            + (noPassword ? ", or add Username and Password to the proxy section." : "."))
+    }
+
+    private func setUsedByRow() {
+        guard let apps = manager.proxyClients else {
+            setInfo(usedByItem, "Used by", "checking…", color: .secondaryLabelColor)
+            setTip(usedByItem, nil)
+            return
+        }
+        guard !apps.isEmpty else {
+            setInfo(usedByItem, "Used by", "No apps connected", color: .secondaryLabelColor)
+            setTip(usedByItem, "No app on this Mac has a connection open to the proxy right now.")
+            return
+        }
+        let total = apps.reduce(0) { $0 + $1.connections }
+        var names = apps.prefix(2).map(\.name).joined(separator: ", ")
+        if apps.count > 2 { names += " +\(apps.count - 2) more" }
+        setInfo(usedByItem, "Used by", "\(names) · \(total) connection\(total == 1 ? "" : "s")")
+        setTip(usedByItem, "Connections open to the proxy now:\n"
+            + apps.map { "\($0.name) — \($0.connections)" }.joined(separator: "\n"))
+    }
+
+    private func setSystemProxyRow() {
+        switch systemProxy {
+        case .thisProxy:
+            setInfo(systemProxyItem, "System proxy", "Uses this proxy")
+            setTip(systemProxyItem, "macOS's proxy settings point here, so Safari and apps that follow them "
+                + "go through the tunnel.")
+        case .other(let address):
+            setInfo(systemProxyItem, "System proxy", "Another proxy · \(address)")
+            setTip(systemProxyItem, "macOS's proxy settings point at a different proxy, so Safari and apps "
+                + "that follow them don't use this tunnel.")
+        case .autoConfig:
+            setInfo(systemProxyItem, "System proxy", "Auto-config (PAC)")
+            setTip(systemProxyItem, "macOS uses a proxy auto-config file, which decides per site whether "
+                + "apps that follow system settings use this proxy.")
+        case .off:
+            setInfo(systemProxyItem, "System proxy", "Off", color: .secondaryLabelColor)
+            setTip(systemProxyItem, "macOS's proxy settings are off: Safari and apps that follow them connect "
+                + "directly. Only apps you point at the proxy use the tunnel.")
+        }
+    }
+
+    private func setDNSRow() {
+        if tunnelConfig.dns.isEmpty {
+            setInfo(dnsItem, "DNS", "Not set — lookups bypass the tunnel", color: .systemOrange)
+            setTip(dnsItem, "With no DNS line in [Interface], wireproxy looks up site names with your Mac's own "
+                + "DNS, outside the tunnel, where your network can see them. Add DNS = 1.1.1.1 (or your VPN's "
+                + "DNS server) to the [Interface] section of your WireGuard config.")
+        } else {
+            var servers = tunnelConfig.dns.prefix(2).joined(separator: ", ")
+            if tunnelConfig.dns.count > 2 { servers += " +\(tunnelConfig.dns.count - 2)" }
+            setInfo(dnsItem, "DNS", servers + " · through the tunnel")
+            setTip(dnsItem, "wireproxy looks up site names with these servers, through the tunnel.")
+        }
+    }
+
+    /// The first peer's current endpoint address, from /metrics.
+    private func liveServerAddress() -> String? {
+        guard let endpoints = manager.tunnelStats?.endpoints, !endpoints.isEmpty else { return nil }
+        let endpoint = tunnelConfig.serverKeyHex.flatMap { endpoints[$0] }
+            ?? (endpoints.count == 1 ? endpoints.values.first : nil)
+        return endpoint.map(WireproxyManager.host(of:))
     }
 
     private func setHealthRow() {
@@ -758,16 +935,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             // and standard WireGuard clients reject CheckAlive — so no nudge.
             if tunnelConfig.isCompanion {
                 setInfo(healthItem, "Health", "Not monitored", color: .secondaryLabelColor)
-                healthItem.toolTip = "Tunnel health needs CheckAlive in your WireGuard config, which standard "
-                    + "WireGuard clients reject. Your config is kept compatible, so it isn't monitored."
+                setTip(healthItem, "Tunnel health needs CheckAlive in your WireGuard config, which standard "
+                    + "WireGuard clients reject. Your config is kept compatible, so it isn't monitored.")
             } else {
                 setInfo(healthItem, "Health", "Not monitored — add CheckAlive", color: .secondaryLabelColor)
-                healthItem.toolTip = "Add CheckAlive = 1.1.1.1 to the [Interface] section of your config "
-                    + "so WireProxyMenu can tell when the tunnel stops passing traffic."
+                setTip(healthItem, "Add CheckAlive = 1.1.1.1 to the [Interface] section of your config "
+                    + "so WireProxyMenu can tell when the tunnel stops passing traffic.")
             }
             return
         }
-        healthItem.toolTip = nil
+        setTip(healthItem, nil)
         switch manager.tunnelHealthy {
         case true?:  setInfo(healthItem, "Health", "OK")
         case false?: setInfo(healthItem, "Health", "Tunnel down", color: .systemOrange)
@@ -817,37 +994,68 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func handshakeText(_ stats: TunnelStats) -> String {
         guard let last = stats.lastHandshake else { return "none yet" }
-        let age = max(0, Int(-last.timeIntervalSinceNow))
-        if age < 60 { return "\(age)s ago" }
-        if age < 3600 { return "\(age / 60)m ago" }
-        return "\(age / 3600)h \((age % 3600) / 60)m ago"
+        return ageText(last) + " ago"
+    }
+
+    /// "38s", "4m", "1h 2m", "3d 4h".
+    private func ageText(_ date: Date) -> String {
+        let age = max(0, Int(-date.timeIntervalSinceNow))
+        if age < 60 { return "\(age)s" }
+        if age < 3600 { return "\(age / 60)m" }
+        if age < 86400 { return "\(age / 3600)h \((age % 3600) / 60)m" }
+        return "\(age / 86400)d \((age % 86400) / 3600)h"
     }
 
     private func rateText(_ bytesPerSecond: Double) -> String {
         rateFormatter.string(fromByteCount: Int64(bytesPerSecond)) + "/s"
     }
 
-    /// "🇳🇱 Amsterdam · Example Net": flag and city, then the provider without
-    /// its AS number, shortened so a long name can't stretch the menu.
-    private func locationText(_ location: ExitLocation) -> String? {
+    /// "🇳🇱 Amsterdam · Example Net · UTC+1": flag and city, the provider
+    /// without its AS number (shortened so a long name can't stretch the
+    /// menu), and the UTC offset — plus, for the exit, the Mac's own offset
+    /// when it differs.
+    private func locationText(_ location: IPLocation, compareWithMac: Bool) -> String? {
         let place = [flagEmoji(location.countryCode), location.city ?? countryName(location.countryCode)]
             .compactMap { $0 }.joined(separator: " ")
         var parts = place.isEmpty ? [] : [place]
         if let provider = location.provider.map(providerName), !provider.isEmpty {
             parts.append(provider.count > 28 ? String(provider.prefix(27)) + "…" : provider)
         }
+        if let zone = location.timeZone.flatMap(TimeZone.init(identifier:)) {
+            let offset = zone.secondsFromGMT()
+            let mac = TimeZone.autoupdatingCurrent.secondsFromGMT()
+            parts.append(utcOffsetText(offset)
+                         + (compareWithMac && offset != mac ? " (Mac: \(utcOffsetText(mac)))" : ""))
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// The row's tooltip: everything known, unabridged.
-    private func locationDetail(_ location: ExitLocation) -> String {
+    private func locationDetail(_ location: IPLocation, compareWithMac: Bool) -> String {
         var place: [String] = []
         for part in [location.city, location.region, countryName(location.countryCode)].compactMap({ $0 })
         where !place.contains(part) {  // city-states repeat themselves
             place.append(part)
         }
-        return ([place.joined(separator: ", "), location.provider ?? ""].filter { !$0.isEmpty })
-            .joined(separator: " · ")
+        var lines = [([place.joined(separator: ", "), location.provider ?? ""].filter { !$0.isEmpty })
+            .joined(separator: " · ")]
+        if let id = location.timeZone, let zone = TimeZone(identifier: id) {
+            lines.append("Time zone: \(id) (\(utcOffsetText(zone.secondsFromGMT())))")
+            let mac = TimeZone.autoupdatingCurrent
+            if compareWithMac, zone.secondsFromGMT() != mac.secondsFromGMT() {
+                lines.append("Your Mac: \(mac.identifier) (\(utcOffsetText(mac.secondsFromGMT()))). Sites can "
+                             + "compare your browser's time zone with the exit's to spot a VPN or proxy.")
+            }
+        }
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// "UTC+1", "UTC−6", "UTC+5:30" (true minus sign).
+    private func utcOffsetText(_ seconds: Int) -> String {
+        let magnitude = abs(seconds)
+        let minutes = (magnitude % 3600) / 60
+        return "UTC" + (seconds < 0 ? "−" : "+") + "\(magnitude / 3600)"
+            + (minutes > 0 ? String(format: ":%02d", minutes) : "")
     }
 
     /// "AS64500 Example Net" → "Example Net".
@@ -1456,17 +1664,70 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return nil
     }
 
-    /// The first peer's endpoint host, how many more peers there are, and
-    /// whether CheckAlive is set — from the WireGuard file: the referenced
-    /// original for a companion, which is where wireproxy reads CheckAlive.
+    /// What the menu shows about a config's tunnel, read at each connect.
+    /// Peers, CheckAlive and DNS come from the WireGuard file — the
+    /// referenced original for a companion, where wireproxy reads them —
+    /// and proxy exposure from the running file's proxy sections.
     private func tunnelConfigInfo(for url: URL) -> TunnelConfigInfo {
         let wgURL = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
-        guard let content = try? String(contentsOf: wgURL, encoding: .utf8) else { return TunnelConfigInfo() }
-
         var info = TunnelConfigInfo()
         info.isCompanion = wgURL != url
-        var peers = 0
+
+        if let content = try? String(contentsOf: wgURL, encoding: .utf8) {
+            var peerBlocks: [Int] = []
+            for entry in Self.iniEntries(content) {
+                switch (entry.section, entry.key) {
+                case ("peer", let key):
+                    if !peerBlocks.contains(entry.block) { peerBlocks.append(entry.block) }
+                    guard entry.block == peerBlocks.first else { continue }
+                    if key == "endpoint", !entry.value.isEmpty {
+                        info.server = Self.endpointHost(entry.value)
+                    } else if key == "publickey" {
+                        // UAPI lists peers by hex key; configs use base64.
+                        info.serverKeyHex = Data(base64Encoded: entry.value)?
+                            .map { String(format: "%02x", $0) }.joined()
+                    }
+                case ("interface", "checkalive"):
+                    info.checkAlive = info.checkAlive || !entry.value.isEmpty
+                case ("interface", "dns"):
+                    // wg-quick also allows search domains here; wireproxy uses addresses.
+                    info.dns += entry.value.split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { Self.isIPAddress($0) }
+                default:
+                    break
+                }
+            }
+            info.extraPeers = max(0, peerBlocks.count - 1)
+        }
+
+        if let content = try? String(contentsOf: url, encoding: .utf8) {
+            var bind: [Int: (section: String, address: String)] = [:]
+            var withPassword: Set<Int> = []
+            for entry in Self.iniEntries(content) where ["socks5", "http", "sni"].contains(entry.section) {
+                if entry.key == "bindaddress", !entry.value.isEmpty {
+                    bind[entry.block] = (entry.section, entry.value)
+                } else if entry.key == "username", !entry.value.isEmpty {
+                    withPassword.insert(entry.block)
+                }
+            }
+            for (block, proxy) in bind.sorted(by: { $0.key < $1.key })
+            where !WireproxyManager.isLoopbackHost(WireproxyManager.host(of: proxy.address)) {
+                info.exposedAddresses.append(proxy.address)
+                // SNI proxies have no authentication to set.
+                if proxy.section != "sni", !withPassword.contains(block) { info.exposedWithoutPassword = true }
+            }
+        }
+        return info
+    }
+
+    /// Key/value lines with their (lowercased) section and which occurrence
+    /// of a section header they fall under, so repeated [Peer] blocks stay
+    /// apart. Comments are dropped.
+    private static func iniEntries(_ content: String) -> [(section: String, block: Int, key: String, value: String)] {
+        var entries: [(section: String, block: Int, key: String, value: String)] = []
         var section = ""
+        var block = -1
         for rawLine in content.components(separatedBy: .newlines) {
             var line = rawLine
             if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
@@ -1474,23 +1735,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
             line = line.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
-
             if line.hasPrefix("["), line.hasSuffix("]") {
                 section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
-                if section == "peer" { peers += 1 }
+                block += 1
                 continue
             }
             guard let eq = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
-            let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if section == "peer", key == "endpoint", info.server == nil, !value.isEmpty {
-                info.server = Self.endpointHost(value)
-            } else if section == "interface", key == "checkalive", !value.isEmpty {
-                info.checkAlive = true
-            }
+            entries.append((section, block,
+                            String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased(),
+                            String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)))
         }
-        info.extraPeers = max(0, peers - 1)
-        return info
+        return entries
+    }
+
+    private static func isIPAddress(_ text: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
     }
 
     /// "vpn.example.com:51820" → "vpn.example.com"; "[2001:db8::1]:51820" → "2001:db8::1".

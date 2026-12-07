@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Location for the direct IP** too, under each IP as an indented row,
+  and the **UTC offset** for both. When the exit's offset differs from
+  your Mac's, the exit row shows the Mac's as well ("UTC+1 (Mac: UTC−6)"):
+  sites can compare the two to spot a VPN or proxy
+- **Used by**: the apps on this Mac with connections open to the proxy,
+  scanned only while the menu is open
+- **System proxy**: whether macOS's proxy settings point at this proxy,
+  another one, or a PAC file, or are off
+- A warning under the proxy address when it's **open to your network**
+  (bound beyond 127.0.0.1), and whether it has no password
+- **DNS**: the tunnel's DNS servers, or an orange warning when the config
+  has none — wireproxy then looks up names with the Mac's own DNS, outside
+  the tunnel
+- **Server** shows the address its name resolved to, from wireproxy's
+  live peer state
+- **Reconnects**: how many times wireproxy stopped unexpectedly and was
+  restarted since launch, and when the last time was
+- Tooltips on Direct IP and Traffic explaining what they show
+
+### Changed
+- The direct IP comes from GeoJS (IPv4-only host) instead of ipify, so it
+  arrives with its location; ipify remains the fallback. ipinfo still
+  handles the exit IP, so no single service sees both addresses
+- Without `CheckAlive` in the config, the health check runs once per
+  connection (and on Check Connection or wake) instead of every 30
+  seconds: wireproxy has nothing to report, so the requests were wasted
+- The menu updates a row only when its text, tooltip or visibility
+  changes, instead of rewriting every row each second
+
+### Fixed
+- Hovering a menu row could highlight the row below it, so the row's
+  tooltip never appeared. Rows were shown and re-hidden every second
+  while the menu was open, which threw off AppKit's hover tracking
+
 ## [1.7.0] - 2026-12-06
 
 ### Changed
