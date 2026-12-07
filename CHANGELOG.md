@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-06
+
 ### Changed
 - Redesigned menu, in the style of the system's Wi-Fi and Bluetooth menus.
   A header shows the app icon, the connection status with a colored dot,
@@ -302,7 +304,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.6.3...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.7.0
 [1.6.3]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.3
 [1.6.2]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.2
 [1.6.1]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.1
