@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-24
+
 ### Added
 - **A dead tunnel shows up when you look.** Opening the menu re-checks the
   exit IP if the last check is more than 5 minutes old (or failed). When
@@ -24,17 +26,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   click to retry) instead of hiding the row, which left Direct IP with
   nothing to compare against
 - Re-checks keep showing the last exit and direct IPs, marked "checking…",
-  instead of blanking them, and give a dead tunnel's verdict sooner
+  instead of blanking them
 - **Port conflicts name the app holding the port** ("Port 1080 Is Used by
   Docker") and offer to quit that app, instead of guessing "likely a
   wireproxy" and killing whatever was listening. The lookup uses libproc,
   no longer an `lsof` subprocess
 - Config files are read by one shared parser instead of six, and the
   config handling moved out of `StatusBarController.swift` into its own file
-- **A dead tunnel shows sooner**: about 25 s after opening the menu (was
-  35 s) and 45 s after connecting (was 60 s). The exit IP check now starts
-  its fallback service if the first hasn't answered in 3 s, instead of
-  waiting for it to time out
+- **A dead tunnel's verdict comes sooner**: about 25 s after opening the
+  menu or choosing Check Connection, and 45 s after connecting. The exit IP
+  check starts its fallback service if the first hasn't answered in 3 s,
+  instead of waiting for it to time out
 - The no-handshake check runs once, 15 s after connecting, instead of
   every 15 s for as long as a broken tunnel stays connected
 
@@ -398,7 +400,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.9.0
 [1.8.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.8.0
 [1.7.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.7.0
 [1.6.3]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.6.3
