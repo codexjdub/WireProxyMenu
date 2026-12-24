@@ -540,8 +540,10 @@ class WireproxyManager {
                     self.handshakeMissing = missing
                     self.onStateChange?()
                 }
-                // A completed handshake never un-happens; the watch is done.
-                if !missing { return }
+                // One verdict, then done: no background polling of a dead
+                // tunnel. A later handshake is picked up when someone looks
+                // (the menu's stats refresh) or by a successful exit IP check.
+                return
             }
         }
     }
@@ -938,6 +940,8 @@ class WireproxyManager {
                     self.exitIPLatencyMs = result.latencyMs
                     self.exitLocation = result.location
                     self.exitIPFailed = false
+                    // Traffic got through the tunnel, so it has a handshake.
+                    self.handshakeMissing = false
                     self.exitIPFetching = false
                     self.exitIPCheckedAt = Date()
                     self.onStateChange?()
@@ -1015,9 +1019,36 @@ class WireproxyManager {
         }
         // ipinfo.io returns the IP and where it is in one request; ipify (IP
         // only) is the fallback when ipinfo is unreachable or rate-limited.
-        if let info = await fetchIPInfo(proxyDictionary: proxy, credentials: credentials) { return info }
-        return await fetchPublicIP(proxyDictionary: proxy, credentials: credentials).map { ($0.ip, $0.latencyMs, nil) }
+        // ipify starts if ipinfo hasn't answered in 3 s (it takes ~1.5 s
+        // through a working tunnel), so a dead tunnel's attempt ends when both
+        // time out (~11 s) rather than one after the other (16 s). ipinfo's
+        // answer is used whenever it has one, for the location.
+        let started = ContinuousClock.now
+        let fallback = Task { () -> (ip: String, latencyMs: Int)? in
+            try? await Task.sleep(nanoseconds: ipifyHedgeNanos)
+            guard !Task.isCancelled else { return nil }
+            return await fetchPublicIP(proxyDictionary: proxy, credentials: credentials)
+        }
+        return await withTaskCancellationHandler {
+            if let info = await fetchIPInfo(proxyDictionary: proxy, credentials: credentials) {
+                fallback.cancel()
+                return info
+            }
+            // ipinfo failed fast (rate-limited, say): start ipify now rather
+            // than when its wait ends.
+            if ContinuousClock.now - started < .nanoseconds(Int64(ipifyHedgeNanos)) {
+                fallback.cancel()
+                return await fetchPublicIP(proxyDictionary: proxy, credentials: credentials)
+                    .map { ($0.ip, $0.latencyMs, nil) }
+            }
+            return await fallback.value.map { ($0.ip, $0.latencyMs, nil) }
+        } onCancel: {
+            fallback.cancel()
+        }
     }
+
+    /// How long ipinfo gets before ipify starts alongside it.
+    private static let ipifyHedgeNanos: UInt64 = 3_000_000_000
 
     private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any],
                                     credentials: ProxyCredentials?) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {

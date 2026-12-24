@@ -31,6 +31,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   no longer an `lsof` subprocess
 - Config files are read by one shared parser instead of six, and the
   config handling moved out of `StatusBarController.swift` into its own file
+- **A dead tunnel shows sooner**: about 25 s after opening the menu (was
+  35 s) and 45 s after connecting (was 60 s). The exit IP check now starts
+  its fallback service if the first hasn't answered in 3 s, instead of
+  waiting for it to time out
+- The no-handshake check runs once, 15 s after connecting, instead of
+  every 15 s for as long as a broken tunnel stays connected
 
 ### Fixed
 - **Reconnecting no longer reports "Port Is in Use" for half a minute.**
