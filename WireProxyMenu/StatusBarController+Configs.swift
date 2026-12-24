@@ -181,12 +181,16 @@ extension StatusBarController {
     }
 
     private func writeConfig(_ content: String, to url: URL) -> Bool {
+        // Write through a symlink to the file it names: an atomic write
+        // would replace the link with a new file, and its permissions with
+        // the link's own (0755: world-readable, private key included).
+        let target = url.resolvingSymlinksInPath()
         // Atomic writes replace the file, so re-apply its permissions.
-        let perms = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
+        let perms = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions] as? NSNumber
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try content.write(to: target, atomically: true, encoding: .utf8)
             if let perms {
-                try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path)
+                try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: target.path)
             }
             return true
         } catch {
@@ -249,12 +253,7 @@ extension StatusBarController {
     /// The root-level WGConfig value, resolved the way wireproxy resolves it
     /// (a bare filename is relative to the config's own directory).
     func referencedConfigPath(of url: URL) -> String? {
-        guard var value = INIFile(contentsOf: url)?.values(of: "wgconfig", in: "").first(where: { !$0.isEmpty })
-        else { return nil }
-        if !value.contains("/") {
-            value = url.deletingLastPathComponent().appendingPathComponent(value).path
-        }
-        return value
+        WireproxyConfig.referencedPath(of: url)
     }
 
     /// Companion path for an original config: named after it, reused when it
@@ -385,7 +384,10 @@ extension StatusBarController {
     /// stacking a second modal on the same config load.
     @discardableResult
     func warnIfConfigPermissive(_ url: URL) -> Bool {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        // The file a symlink names: the link's own mode is always 0755.
+        // The ignore list stays keyed by the path as configured.
+        let file = url.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let perms = attrs[.posixPermissions] as? NSNumber else { return false }
         let mode = perms.uint16Value
         guard mode & 0o077 != 0 else { return false }  // group/other already have no access
@@ -410,7 +412,7 @@ extension StatusBarController {
         do {
             try FileManager.default.setAttributes(
                 [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: url.path
+                ofItemAtPath: file.path
             )
         } catch {
             showAlert("Couldn't Change Permissions", error.localizedDescription)

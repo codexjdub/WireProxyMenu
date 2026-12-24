@@ -151,6 +151,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             Task { @MainActor [weak self] in self?.networkPathChanged() }
         }
         pathMonitor.start(queue: .global(qos: .utility))
+        manager.isNetworkUp = { [weak self] in self?.pathMonitor.currentPath.status != .unsatisfied }
 
         restoreConfig()
     }
@@ -166,14 +167,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshProbesAfterSettling()
     }
 
-    /// Coalesces bursts of wake/path events into one probe refresh, delayed
-    /// so the network has a moment to come back up.
+    /// Coalesces bursts of wake/path events into one probe refresh (or an
+    /// early reconnect attempt), delayed so the network has a moment to
+    /// come back up.
     private func refreshProbesAfterSettling() {
         probeSettleTask?.cancel()
         probeSettleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.manager.refreshProbes()
+            guard !Task.isCancelled, let self else { return }
+            self.manager.networkChanged(pathSatisfied: self.pathMonitor.currentPath.status == .satisfied)
         }
     }
 
@@ -772,9 +774,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             connectedSince = nil
             // Counts down on the menu's existing 1s tick — no timer of its own.
             let remaining = manager.reconnectAt.map { Int($0.timeIntervalSinceNow.rounded(.up)) } ?? 0
-            setHeaderStatus(remaining > 0
-                            ? "Reconnecting in \(remaining)s (attempt \(attempt))"
-                            : "Reconnecting… (attempt \(attempt))", tone: .warning)
+            if manager.waitingForNetwork {
+                setHeaderStatus("No network · will reconnect when it's back", tone: .warning)
+            } else if let host = manager.lookupFailureHost {
+                // Offline or DNS down: retried until it resolves, so say why.
+                setHeaderStatus(remaining > 0
+                                ? "Can't look up \(host) · retry in \(remaining)s"
+                                : "Can't look up \(host) · retrying…", tone: .warning)
+            } else {
+                setHeaderStatus(remaining > 0
+                                ? "Reconnecting in \(remaining)s (attempt \(attempt))"
+                                : "Reconnecting… (attempt \(attempt))", tone: .warning)
+            }
             setIconState(.warning)
             (connectionSection + tunnelSection).forEach { setVisible($0, false) }
             setTickingInfo(versionItem, wireproxyVersionText)
@@ -1028,7 +1039,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             state = "Connected" + (connectionProblem.map { " (\($0))" } ?? "")
                 + (manager.proxyAddress.map { " · \($0)" } ?? "")
         case .reconnecting:
-            state = "Reconnecting…"
+            state = manager.waitingForNetwork ? "No network — will reconnect when it's back"
+                : manager.lookupFailureHost.map { "Reconnecting — can't look up \($0)" } ?? "Reconnecting…"
         case .disconnected:
             state = "Disconnected"
         }

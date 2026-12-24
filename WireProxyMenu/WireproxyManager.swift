@@ -55,6 +55,12 @@ struct PortListener {
     let isLeftoverWireproxy: Bool
 }
 
+/// A proxy section's login, for the app's own probes through it.
+struct ProxyCredentials: Sendable {
+    let user: String
+    let password: String
+}
+
 struct TunnelRates {
     var rxPerSecond: Double
     var txPerSecond: Double
@@ -71,6 +77,22 @@ class WireproxyManager {
     private(set) var proxyKind: String?  // "socks5" | "http" | "sni"
     /// Every proxy section's BindAddress in the running config.
     private(set) var proxyEndpoints: [(section: String, address: String)] = []
+    /// The displayed proxy's login, if it has one: the exit IP probe must
+    /// sign in like any other client.
+    private var proxyCredentials: ProxyCredentials?
+    /// Whether the peers' AllowedIPs route the internet. A split tunnel
+    /// can't reach the exit IP services, so the probes that need them are
+    /// skipped rather than reporting a working tunnel as broken.
+    private(set) var routesInternet = true
+    /// The Endpoint host wireproxy couldn't look up on its last exit
+    /// (offline, or DNS down): shown while reconnecting.
+    private(set) var lookupFailureHost: String?
+    /// Reconnecting is paused until the network is back: with no network,
+    /// every launch would fail the same lookup. networkChanged() resumes it.
+    private(set) var waitingForNetwork = false
+    /// Whether the Mac has a usable network path; set by the controller,
+    /// which owns the path monitor.
+    var isNetworkUp: () -> Bool = { true }
     private(set) var state: ManagerState = .disconnected
     /// When the pending reconnect attempt launches (for the menu's countdown).
     private(set) var reconnectAt: Date?
@@ -152,10 +174,13 @@ class WireproxyManager {
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAt = nil
+        lookupFailureHost = nil
+        waitingForNetwork = false
         stopProbes()
         terminateProcess()
         proxyAddress = nil
         proxyEndpoints = []
+        proxyCredentials = nil
         state = .disconnected
         onStateChange?()
     }
@@ -178,9 +203,12 @@ class WireproxyManager {
 
         pendingRestart = true
         intentionallyStopped = true
+        lookupFailureHost = nil
+        waitingForNetwork = false
         stopProbes()
         proxyAddress = nil
         proxyEndpoints = []
+        proxyCredentials = nil
         state = .disconnected
         onStateChange?()
         proc.terminate()
@@ -207,10 +235,28 @@ class WireproxyManager {
         guard Darwin.kill(pid, 0) == 0,  // still running
               Self.isBundledWireproxy(pid) else { return }
         Darwin.kill(pid, SIGTERM)
+        // The launch's port check runs right after this, and the listener
+        // outlives the signal by a few ms (measured ~3 ms): wait for the
+        // exit, then SIGKILL one that lingers. Blocks only at launch, and
+        // only when an orphan was found.
+        if !Self.waitForExit(pid, seconds: 1) {
+            Darwin.kill(pid, SIGKILL)
+            _ = Self.waitForExit(pid, seconds: 0.5)
+        }
+    }
+
+    nonisolated private static func waitForExit(_ pid: pid_t, seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if Darwin.kill(pid, 0) != 0 && errno == ESRCH { return true }
+            usleep(5_000)
+        }
+        return false
     }
 
     private func launchProcess(attempt: Int = 0) {
         reconnectAt = nil
+        waitingForNetwork = false
         guard let configURL else { return }
 
         guard let binaryURL = Bundle.main.url(forAuxiliaryExecutable: "wireproxy") else {
@@ -220,7 +266,8 @@ class WireproxyManager {
             return
         }
 
-        let proxies = parseProxyAddresses(from: configURL)
+        let config = INIFile(contentsOf: configURL)
+        let proxies = config.map(WireproxyConfig.proxies(in:)) ?? []
 
         if let conflict = proxies.first(where: { isPortInUse($0.address) }) {
             state = .disconnected
@@ -235,7 +282,11 @@ class WireproxyManager {
             ?? proxies.first
         proxyAddress = preferred?.address
         proxyKind = preferred?.section
-        proxyEndpoints = proxies
+        proxyEndpoints = proxies.map { ($0.section, $0.address) }
+        proxyCredentials = preferred?.credentials
+        let wireGuard = INIFile(contentsOf: WireproxyConfig.wireGuardURL(for: configURL))
+        routesInternet = wireGuard.map(WireproxyConfig.routesInternet) ?? true
+        let endpointHosts = wireGuard.map(WireproxyConfig.endpointHosts) ?? []
 
         let proc = Process()
         proc.executableURL = binaryURL
@@ -291,13 +342,23 @@ class WireproxyManager {
                     return
                 }
 
-                let ranBriefly = Date().timeIntervalSince(launchDate) < 3
-                if status != 0, ranBriefly, attempt >= 2 {
+                let stderr = stderrBuffer.text
+                // wireproxy looks up the Endpoint at startup and exits when it
+                // can't — offline, or DNS down. That's a startup failure however
+                // long the lookup took, and is retried until the network is
+                // back (networkChanged() retries at once), never given up on.
+                // Only the Endpoint's own lookup: after a long run, the output
+                // may hold some client's failed lookup of an unrelated site.
+                let lookupHost = Self.failedLookupHost(in: stderr)
+                    .flatMap { endpointHosts.contains($0.lowercased()) ? $0 : nil }
+                self.lookupFailureHost = lookupHost
+                let failedAtStartup = Date().timeIntervalSince(launchDate) < 3 || lookupHost != nil
+                if status != 0, failedAtStartup, attempt >= 2, lookupHost == nil {
                     self.proxyAddress = nil
                     self.proxyEndpoints = []
+                    self.proxyCredentials = nil
                     self.state = .disconnected
                     self.onStateChange?()
-                    let stderr = stderrBuffer.text
                     self.onFatalError?(
                         "wireproxy Keeps Exiting",
                         "wireproxy exits immediately after starting — check the config."
@@ -307,12 +368,12 @@ class WireproxyManager {
                 }
 
                 // A new outage, not a retry of the current one failing again.
-                if attempt == 0 || !ranBriefly {
+                if attempt == 0 || !failedAtStartup {
                     self.reconnectCount += 1
                     self.lastDropAt = Date()
                 }
                 // A crash after a stable run restarts backoff from the beginning.
-                self.scheduleReconnect(attempt: ranBriefly ? attempt : 0)
+                self.scheduleReconnect(attempt: failedAtStartup ? attempt : 0)
             }
         }
 
@@ -331,6 +392,7 @@ class WireproxyManager {
         } catch {
             proxyAddress = nil
             proxyEndpoints = []
+            proxyCredentials = nil
             state = .disconnected
             onStateChange?()
             onFatalError?("wireproxy Couldn't Start", error.localizedDescription)
@@ -351,15 +413,29 @@ class WireproxyManager {
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, !self.intentionallyStopped else { return }
+                // Offline, the lookup can only fail again: wait for the
+                // network instead of relaunching every 30 s for hours.
+                if self.lookupFailureHost != nil, !self.isNetworkUp() {
+                    self.reconnectAt = nil
+                    self.waitingForNetwork = true
+                    self.onStateChange?()
+                    return
+                }
                 self.launchProcess(attempt: attempt + 1)
             }
         }
     }
 
     private func terminateProcess() {
-        process?.terminate()
+        guard let proc = process else { return }
+        proc.terminate()
         process = nil
         UserDefaults.standard.removeObject(forKey: "wireproxyPID")
+        // Like restart(): one that ignores SIGTERM would keep the port.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if proc.isRunning { Darwin.kill(proc.processIdentifier, SIGKILL) }
+        }
     }
 
     // MARK: - Tunnel health & exit IP
@@ -440,7 +516,9 @@ class WireproxyManager {
     private func startHandshakeWatch() {
         handshakeTask?.cancel()
         handshakeMissing = false
-        guard proxyKind == "socks5" || proxyKind == "http",
+        // Only the exit IP probe guarantees traffic into the tunnel, and it
+        // runs only for socks5/http configs that route the internet.
+        guard proxyKind == "socks5" || proxyKind == "http", routesInternet,
               let healthPort,
               let url = URL(string: "http://127.0.0.1:\(healthPort)/metrics") else { return }
 
@@ -742,6 +820,34 @@ class WireproxyManager {
         onStateChange?()  // health resets to unknown; the IP rows say "checking…"
     }
 
+    /// After wake or a network change: re-check a running tunnel, or retry a
+    /// pending reconnect now instead of waiting out its backoff, when the
+    /// network is up (a failed lookup is likely to work now).
+    func networkChanged(pathSatisfied: Bool) {
+        switch state {
+        case .connected:
+            refreshProbes()
+        case .reconnecting(let nextAttempt):
+            // Only between attempts (waiting out a backoff, or for the
+            // network), never over a running process.
+            guard pathSatisfied, process == nil else { return }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            launchProcess(attempt: nextAttempt)
+        case .disconnected:
+            break
+        }
+    }
+
+    /// The host in a Go DNS error, as wireproxy prints it when the Endpoint
+    /// lookup fails: "lookup vpn.example.com: no such host", or
+    /// "lookup vpn.example.com on 192.168.1.1:53: …".
+    nonisolated static func failedLookupHost(in stderr: String) -> String? {
+        guard let range = stderr.range(of: "lookup ", options: .backwards) else { return nil }
+        let host = stderr[range.upperBound...].prefix { $0 != ":" && $0 != " " && !$0.isNewline }
+        return host.isEmpty ? nil : String(host)
+    }
+
     /// On menu open: re-check the exit IP when the last check is over 5
     /// minutes old, or failed. Without CheckAlive in the config, this is the
     /// only way a tunnel that died after connecting shows up — and it runs
@@ -800,8 +906,9 @@ class WireproxyManager {
             exitIPFailed = false
         }
         exitIPFetching = false
-        // SNI proxies can't tunnel arbitrary requests.
-        guard proxyKind == "socks5" || proxyKind == "http",
+        // SNI proxies can't tunnel arbitrary requests, and a split tunnel
+        // doesn't route the lookup services.
+        guard proxyKind == "socks5" || proxyKind == "http", routesInternet,
               let address = proxyAddress,
               let lastColon = address.lastIndex(of: ":"),
               let port = Int(address[address.index(after: lastColon)...]) else { return }
@@ -813,6 +920,7 @@ class WireproxyManager {
         if host.isEmpty || host == "0.0.0.0" || host == "::" { host = "127.0.0.1" }
 
         let socks = proxyKind == "socks5"
+        let credentials = proxyCredentials
         // At connect the first handshake may still be under way, so retry
         // while the tunnel warms up; a re-check of a running tunnel needs
         // only one retry, so a dead one is reported sooner.
@@ -824,7 +932,7 @@ class WireproxyManager {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: keepCurrent ? 3_000_000_000 : 5_000_000_000) }
                 guard let self, !Task.isCancelled else { return }
                 guard case .connected = self.state else { return }
-                if let result = await Self.fetchExitIP(host: host, port: port, socks: socks) {
+                if let result = await Self.fetchExitIP(host: host, port: port, socks: socks, credentials: credentials) {
                     guard !Task.isCancelled, case .connected = self.state else { return }
                     self.exitIP = result.ip
                     self.exitIPLatencyMs = result.latencyMs
@@ -857,7 +965,7 @@ class WireproxyManager {
         directIPFetching = false
         guard case .connected = state else { return }
         // Only worth showing next to an exit IP to compare against.
-        guard proxyKind == "socks5" || proxyKind == "http" else { return }
+        guard proxyKind == "socks5" || proxyKind == "http", routesInternet else { return }
 
         directIPFetching = true
         directIPTask = Task { [weak self] in
@@ -882,14 +990,22 @@ class WireproxyManager {
         }
     }
 
-    private static func fetchExitIP(host: String, port: Int, socks: Bool) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
-        let proxy: [AnyHashable: Any]
+    private static func fetchExitIP(host: String, port: Int, socks: Bool,
+                                    credentials: ProxyCredentials?) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
+        var proxy: [AnyHashable: Any]
         if socks {
             proxy = [
                 kCFNetworkProxiesSOCKSEnable as String: 1,
                 kCFNetworkProxiesSOCKSProxy as String: host,
                 kCFNetworkProxiesSOCKSPort as String: port,
             ]
+            // CFNetwork signs in to a SOCKS proxy from these keys; an HTTP
+            // proxy's login goes through ProxyLoginDelegate instead (the
+            // equivalent dictionary keys are ignored — tested).
+            if let credentials {
+                proxy[kCFStreamPropertySOCKSUser as String] = credentials.user
+                proxy[kCFStreamPropertySOCKSPassword as String] = credentials.password
+            }
         } else {
             proxy = [
                 kCFNetworkProxiesHTTPSEnable as String: 1,
@@ -899,12 +1015,13 @@ class WireproxyManager {
         }
         // ipinfo.io returns the IP and where it is in one request; ipify (IP
         // only) is the fallback when ipinfo is unreachable or rate-limited.
-        if let info = await fetchIPInfo(proxyDictionary: proxy) { return info }
-        return await fetchPublicIP(proxyDictionary: proxy).map { ($0.ip, $0.latencyMs, nil) }
+        if let info = await fetchIPInfo(proxyDictionary: proxy, credentials: credentials) { return info }
+        return await fetchPublicIP(proxyDictionary: proxy, credentials: credentials).map { ($0.ip, $0.latencyMs, nil) }
     }
 
-    private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
-        let session = oneShotSession(proxyDictionary)
+    private static func fetchIPInfo(proxyDictionary: [AnyHashable: Any],
+                                    credentials: ProxyCredentials?) async -> (ip: String, latencyMs: Int, location: IPLocation?)? {
+        let session = oneShotSession(proxyDictionary, credentials: credentials)
         defer { session.finishTasksAndInvalidate() }
         guard let url = URL(string: "https://ipinfo.io/json") else { return nil }
         var request = URLRequest(url: url)
@@ -960,8 +1077,9 @@ class WireproxyManager {
     ]
 
     /// Pass `noProxyDictionary` for a deliberately unproxied fetch.
-    private static func fetchPublicIP(proxyDictionary: [AnyHashable: Any]) async -> (ip: String, latencyMs: Int)? {
-        let session = oneShotSession(proxyDictionary)
+    private static func fetchPublicIP(proxyDictionary: [AnyHashable: Any],
+                                      credentials: ProxyCredentials? = nil) async -> (ip: String, latencyMs: Int)? {
+        let session = oneShotSession(proxyDictionary, credentials: credentials)
         defer { session.finishTasksAndInvalidate() }
 
         let started = Date()
@@ -984,11 +1102,15 @@ class WireproxyManager {
         return inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
     }
 
-    private static func oneShotSession(_ proxyDictionary: [AnyHashable: Any]) -> URLSession {
+    /// Every one-shot session gets ProxyLoginDelegate, with or without
+    /// credentials, so a proxy login request never reaches macOS. Callers
+    /// invalidate the session, which releases the delegate.
+    private static func oneShotSession(_ proxyDictionary: [AnyHashable: Any],
+                                       credentials: ProxyCredentials? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
         config.connectionProxyDictionary = proxyDictionary
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: ProxyLoginDelegate(credentials), delegateQueue: nil)
     }
 
     /// The preferred port if it's free, else the next free port above it
@@ -1058,14 +1180,14 @@ class WireproxyManager {
         guard sock >= 0 else { return false }
         defer { Darwin.close(sock) }
 
+        // Bind the way wireproxy will: Go listens with SO_REUSEADDR, so the
+        // previous wireproxy's closed connections, lingering in TIME_WAIT for
+        // ~30 s after a restart, don't block it. A plain bind would fail on
+        // them (measured: 31 s with one app connected); a live listener
+        // still fails this one.
+        var reuse: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         return Darwin.bind(sock, info.pointee.ai_addr, info.pointee.ai_addrlen) != 0
-    }
-
-    /// Every BindAddress in the config, with its section.
-    private func parseProxyAddresses(from url: URL) -> [(section: String, address: String)] {
-        (INIFile(contentsOf: url)?.entries ?? [])
-            .filter { $0.key == "bindaddress" && !$0.value.isEmpty }
-            .map { ($0.section, $0.value) }
     }
 }
 
@@ -1087,6 +1209,27 @@ private struct GeoJSResponse: Decodable {
     let country_code: String?
     let organization_name: String?
     let timezone: String?
+}
+
+/// Answers an HTTP proxy's login challenge with the config's credentials,
+/// once (a second challenge means they were refused), and cancels any it
+/// can't answer. Left to the system, an unanswered proxy login shows a
+/// "Proxy Authentication Required" dialog sending the user to System
+/// Settings, during a background check, for a password that belongs in the
+/// config (seen in testing). A cancelled check fails like any other.
+private final class ProxyLoginDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let credentials: ProxyCredentials?
+
+    init(_ credentials: ProxyCredentials?) {
+        self.credentials = credentials
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        guard challenge.protectionSpace.isProxy() else { return (.performDefaultHandling, nil) }
+        guard let credentials, challenge.previousFailureCount == 0 else { return (.cancelAuthenticationChallenge, nil) }
+        return (.useCredential, URLCredential(user: credentials.user, password: credentials.password, persistence: .none))
+    }
 }
 
 /// Rolling tail of process output, appendable from the pipe's readability

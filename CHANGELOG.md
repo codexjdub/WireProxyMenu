@@ -32,6 +32,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Config files are read by one shared parser instead of six, and the
   config handling moved out of `StatusBarController.swift` into its own file
 
+### Fixed
+- **Reconnecting no longer reports "Port Is in Use" for half a minute.**
+  When an app was connected through the proxy, the old connections kept
+  the port in a closing state for ~30 s after a disconnect or restart, and
+  the port check counted them as a conflict. It now binds the way
+  wireproxy does, so only a real listener counts
+- **Password-protected proxies**: the exit IP check now signs in with the
+  config's `Username` and `Password`, instead of always reporting "no
+  traffic through tunnel". With an HTTP proxy it also raised macOS's
+  "Proxy Authentication Required" dialog after every connect; the app now
+  never hands a proxy login to the system
+- **Split tunnels** (`AllowedIPs` covering only some networks, such as a
+  home LAN) no longer show "no traffic through tunnel" and "No handshake":
+  public lookup services can't be reached through such a tunnel, so the
+  exit IP check is skipped for them
+- **Starting while offline keeps retrying** instead of giving up with
+  "wireproxy Keeps Exiting" after three tries. The status names the server
+  it can't look up; with no network at all it waits ("No network · will
+  reconnect when it's back") and reconnects as soon as the network returns
+- Relaunching after a crash waits for the leftover wireproxy to exit, so
+  its port no longer shows as in use
+- Symlinked configs: the permissions check reads the file the link points
+  to (it warned about the link itself every time), and adding a proxy
+  section writes through the link instead of replacing it with a copy
+
 ## [1.8.0] - 2026-12-07
 
 ### Added

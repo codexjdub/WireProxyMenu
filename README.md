@@ -14,7 +14,7 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 ## Features
 
 - Connect/disconnect wireproxy from the menu bar, with a switch like the system's Wi-Fi menu
-- Auto-connects on launch using the last config, and auto-reconnects if wireproxy exits unexpectedly
+- Auto-connects on launch using the last config, and auto-reconnects if wireproxy exits unexpectedly, including after starting offline
 - Keeps a list of your configs; switch between them in one click
 - Shows the proxy address and connection time
 - Shows your exit IP — fetched through the tunnel itself, with latency — next to your direct IP, so traffic leaking outside the tunnel is obvious at a glance
@@ -102,6 +102,8 @@ The exit IP and its location come from [ipinfo.io](https://ipinfo.io), queried t
 ## Tunnel health
 
 "Connected" means the wireproxy process is running. To tell whether traffic actually gets through, the app checks the exit IP through the tunnel: at connect, after sleep or a network change, on **Check Connection**, and when you open the menu if the last check is more than 5 minutes old. When the check fails, the menu shows **Connected — no traffic through tunnel**, the Exit IP row reads **Couldn't reach**, and the menu bar icon gets an orange dot.
+
+A split tunnel — `AllowedIPs` covering only some networks, such as your home LAN — can't reach the public services the exit IP comes from, so for those configs the app skips that check; add `CheckAlive` with an address inside the tunnel to monitor them.
 
 For continuous monitoring between those checks, add these lines to the `[Interface]` section of your config:
 
