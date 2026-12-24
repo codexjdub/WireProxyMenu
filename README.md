@@ -27,7 +27,7 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 - Adds the proxy section to plain WireGuard configs for you — in the file, or in a companion file that leaves your config untouched (see [Config format](#config-format))
 - Detects tunnels whose private IPv6 address breaks some sites under proxy-side DNS, and offers the fix
 - Validates configs before connecting, and warns if one is readable by other users
-- Detects port conflicts with a one-click fix
+- Detects port conflicts, names the app holding the port, and offers to quit it
 
 ## Download
 
@@ -91,7 +91,7 @@ open build/WireProxyMenu.app
 
 The menu stays open when you flip the switch, so you can watch it connect. The **Connection** section then shows the proxy address (e.g. `127.0.0.1:1080`). Press ⌘C with the menu open to copy it to the clipboard; the menu bar icon turns into a checkmark for a moment to confirm.
 
-A few seconds after connecting, the menu also shows your exit IP — the public address your traffic leaves from, fetched through the tunnel itself — and where it is. Press ⇧⌘C to copy the exit IP; click the direct IP or the server to copy those. Use **Check Connection** (⌘R) to re-fetch them and re-check tunnel health on demand.
+A few seconds after connecting, the menu also shows your exit IP — the public address your traffic leaves from, fetched through the tunnel itself — and where it is. Press ⇧⌘C to copy the exit IP; click the direct IP or the server to copy those. Use **Check Connection** (⌘R) to re-fetch them and re-check tunnel health on demand; the menu bar icon shows ↻ while it checks, then a checkmark if all is well.
 
 Every config you open is listed under **Configs**; click one to switch to it. The active config (checked) has a submenu with **Show in Finder** and **Remove from List…**.
 
@@ -101,14 +101,16 @@ The exit IP and its location come from [ipinfo.io](https://ipinfo.io), queried t
 
 ## Tunnel health
 
-"Connected" normally only means the wireproxy process is running. To let the app detect a tunnel that is up but not passing traffic, add these lines to the `[Interface]` section of your config:
+"Connected" means the wireproxy process is running. To tell whether traffic actually gets through, the app checks the exit IP through the tunnel: at connect, after sleep or a network change, on **Check Connection**, and when you open the menu if the last check is more than 5 minutes old. When the check fails, the menu shows **Connected — no traffic through tunnel**, the Exit IP row reads **Couldn't reach**, and the menu bar icon gets an orange dot.
+
+For continuous monitoring between those checks, add these lines to the `[Interface]` section of your config:
 
 ```ini
 CheckAlive = 1.1.1.1
 CheckAliveInterval = 30
 ```
 
-wireproxy will ping that address through the tunnel, and the app polls the result every 30 seconds. If the pings go stale, the menu shows **Connected — tunnel down**, the Health row turns orange, and the menu bar icon dims. Without `CheckAlive`, the Health row reads **Not monitored** and the app stays quiet rather than guessing.
+wireproxy will ping that address through the tunnel, and the app polls the result every 30 seconds. If the pings go stale, the menu shows **Connected — tunnel down**, the Health row turns orange, and the menu bar icon gets an orange dot. Without `CheckAlive`, the Health row reads **Not monitored**.
 
 ## Config format
 

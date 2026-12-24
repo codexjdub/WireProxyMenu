@@ -46,6 +46,15 @@ enum SystemProxyStatus {
     case autoConfig      // PAC file or auto-discovery; not evaluated
 }
 
+/// A process listening on a TCP port: what's in the way when a proxy's
+/// port is taken.
+struct PortListener {
+    let pid: pid_t
+    let name: String
+    /// A wireproxy from this app's bundle, left over from an earlier run.
+    let isLeftoverWireproxy: Bool
+}
+
 struct TunnelRates {
     var rxPerSecond: Double
     var txPerSecond: Double
@@ -72,6 +81,13 @@ class WireproxyManager {
     private(set) var exitIPLatencyMs: Int?
     private(set) var exitLocation: IPLocation?
     private(set) var exitIPFetching = false
+    /// Every attempt of the last exit IP check failed: nothing is getting
+    /// through the tunnel (or both lookup services are down).
+    private(set) var exitIPFailed = false
+    /// When the last exit IP check finished, either way.
+    private var exitIPCheckedAt: Date?
+    /// How old an exit IP check may be before opening the menu re-runs it.
+    private static let exitIPMaxAge: TimeInterval = 300
     private(set) var directIP: String?
     private(set) var directLocation: IPLocation?
     private(set) var directIPFetching = false
@@ -188,14 +204,8 @@ class WireproxyManager {
         UserDefaults.standard.removeObject(forKey: "wireproxyPID")
 
         let pid = pid_t(stored)
-        guard Darwin.kill(pid, 0) == 0 else { return }  // no longer running
-
-        var buffer = [UInt8](repeating: 0, count: 4096)  // PROC_PIDPATHINFO_MAXSIZE
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return }
-        let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
-        guard path.hasSuffix("WireProxyMenu.app/Contents/MacOS/wireproxy") else { return }
-
+        guard Darwin.kill(pid, 0) == 0,  // still running
+              Self.isBundledWireproxy(pid) else { return }
         Darwin.kill(pid, SIGTERM)
     }
 
@@ -320,7 +330,7 @@ class WireproxyManager {
             startHandshakeWatch()
         } catch {
             proxyAddress = nil
-        proxyEndpoints = []
+            proxyEndpoints = []
             state = .disconnected
             onStateChange?()
             onFatalError?("wireproxy Couldn't Start", error.localizedDescription)
@@ -377,6 +387,8 @@ class WireproxyManager {
         exitIPLatencyMs = nil
         exitLocation = nil
         exitIPFetching = false
+        exitIPFailed = false
+        exitIPCheckedAt = nil
         tunnelStats = nil
         lastRates = nil
         lastStatsSample = nil
@@ -553,54 +565,72 @@ class WireproxyManager {
 
     /// Established TCP connections from this user's processes to a proxy
     /// port on this Mac, grouped by app (helpers count toward the app whose
-    /// bundle contains them). libproc only; no lsof subprocess. Processes
-    /// of other users can't be inspected and are skipped.
+    /// bundle contains them).
     nonisolated static func scanProxyClients(ports: Set<UInt16>, excluding: Set<pid_t>) -> [ProxyClientApp] {
         let local = localAddresses()
+        var byPID: [pid_t: Int] = [:]
+        forEachTCPSocket { pid, tcp in
+            guard !excluding.contains(pid), tcp.tcpsi_state == Int32(TSI_S_ESTABLISHED) else { return }
+            let ini = tcp.tcpsi_ini
+            guard ports.contains(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))) else { return }
+            // Only connections to this Mac: a server elsewhere on the same
+            // port number isn't our proxy.
+            var remote = Data()
+            if ini.insi_vflag & UInt8(INI_IPV4) != 0 {
+                var v4 = ini.insi_faddr.ina_46.i46a_addr4
+                remote = withUnsafeBytes(of: &v4) { Data($0) }
+            } else {
+                var v6 = ini.insi_faddr.ina_6
+                remote = withUnsafeBytes(of: &v6) { Data($0) }
+            }
+            let loopbackV4 = remote.count == 4 && remote.first == 127
+            guard loopbackV4 || local.contains(remote) else { return }
+            byPID[pid, default: 0] += 1
+        }
+        var byApp: [String: Int] = [:]
+        for (pid, connections) in byPID { byApp[appName(for: pid), default: 0] += connections }
+        return byApp.map { ProxyClientApp(name: $0.key, connections: $0.value) }
+            .sorted { $0.connections != $1.connections ? $0.connections > $1.connections : $0.name < $1.name }
+    }
+
+    /// The processes listening on a TCP port, to name what holds a proxy's
+    /// port. Empty when the listener belongs to another user or the system.
+    nonisolated static func portListeners(_ port: UInt16) -> [PortListener] {
+        var pids: Set<pid_t> = []
+        forEachTCPSocket { pid, tcp in
+            guard tcp.tcpsi_state == Int32(TSI_S_LISTEN),
+                  UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)) == port else { return }
+            pids.insert(pid)
+        }
+        return pids.sorted().map {
+            PortListener(pid: $0, name: appName(for: $0), isLeftoverWireproxy: isBundledWireproxy($0))
+        }
+    }
+
+    /// Every TCP socket of this user's processes, via libproc (no lsof
+    /// subprocess). Other users' processes can't be inspected and are skipped.
+    nonisolated private static func forEachTCPSocket(_ body: (pid_t, tcp_sockinfo) -> Void) {
         let pidCount = proc_listallpids(nil, 0)
-        guard pidCount > 0 else { return [] }
+        guard pidCount > 0 else { return }
         var pids = [pid_t](repeating: 0, count: Int(pidCount) + 64)
         let filled = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        guard filled > 0 else { return [] }
+        guard filled > 0 else { return }
 
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
-        var byApp: [String: Int] = [:]
-        for pid in pids.prefix(Int(filled)) where pid > 0 && !excluding.contains(pid) {
+        for pid in pids.prefix(Int(filled)) where pid > 0 {
             let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard needed > 0 else { continue }  // gone, or not ours to inspect
             var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / fdStride + 16)
             let used = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
             guard used > 0 else { continue }
-
-            var connections = 0
             for fd in fds.prefix(Int(used) / fdStride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
                 var info = socket_fdinfo()
                 guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, socketInfoSize) == socketInfoSize,
                       info.psi.soi_kind == Int32(SOCKINFO_TCP) else { continue }
-                let tcp = info.psi.soi_proto.pri_tcp
-                guard tcp.tcpsi_state == Int32(TSI_S_ESTABLISHED) else { continue }
-                let ini = tcp.tcpsi_ini
-                let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
-                guard ports.contains(port) else { continue }
-                // Only connections to this Mac: a server elsewhere on the same
-                // port number isn't our proxy.
-                var remote = Data()
-                if ini.insi_vflag & UInt8(INI_IPV4) != 0 {
-                    var v4 = ini.insi_faddr.ina_46.i46a_addr4
-                    remote = withUnsafeBytes(of: &v4) { Data($0) }
-                } else {
-                    var v6 = ini.insi_faddr.ina_6
-                    remote = withUnsafeBytes(of: &v6) { Data($0) }
-                }
-                let loopbackV4 = remote.count == 4 && remote.first == 127
-                guard loopbackV4 || local.contains(remote) else { continue }
-                connections += 1
+                body(pid, info.psi.soi_proto.pri_tcp)
             }
-            if connections > 0 { byApp[appName(for: pid), default: 0] += connections }
         }
-        return byApp.map { ProxyClientApp(name: $0.key, connections: $0.value) }
-            .sorted { $0.connections != $1.connections ? $0.connections > $1.connections : $0.name < $1.name }
     }
 
     /// This Mac's interface addresses as raw bytes (4 for IPv4, 16 for IPv6).
@@ -630,14 +660,23 @@ class WireproxyManager {
     /// The outermost app bundle in the process's path ("Google Chrome" for
     /// its helpers), else the executable's name ("curl").
     nonisolated private static func appName(for pid: pid_t) -> String {
-        var buffer = [UInt8](repeating: 0, count: 4096)  // PROC_PIDPATHINFO_MAXSIZE
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return "pid \(pid)" }
-        let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
+        guard let path = executablePath(pid) else { return "pid \(pid)" }
         if let bundle = path.split(separator: "/").first(where: { $0.hasSuffix(".app") }) {
             return String(bundle.dropLast(4))
         }
         return (path as NSString).lastPathComponent
+    }
+
+    nonisolated private static func executablePath(_ pid: pid_t) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 4096)  // PROC_PIDPATHINFO_MAXSIZE
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
+    }
+
+    /// The wireproxy inside a WireProxyMenu app bundle (this copy or another).
+    nonisolated private static func isBundledWireproxy(_ pid: pid_t) -> Bool {
+        executablePath(pid)?.hasSuffix("WireProxyMenu.app/Contents/MacOS/wireproxy") == true
     }
 
     /// Read on menu open; cheap (an in-memory dictionary from configd).
@@ -696,10 +735,22 @@ class WireproxyManager {
     func refreshProbes() {
         guard case .connected = state else { return }
         startHealthPolling(initialDelayNanos: 0)
-        startExitIPFetch(initialDelayNanos: 0)
-        startDirectIPFetch()
+        // Re-checks keep showing the last answers until new ones arrive.
+        startExitIPFetch(initialDelayNanos: 0, keepCurrent: true)
+        startDirectIPFetch(keepCurrent: true)
         refreshTunnelStats()
-        onStateChange?()  // the probes reset their values to unknown
+        onStateChange?()  // health resets to unknown; the IP rows say "checking…"
+    }
+
+    /// On menu open: re-check the exit IP when the last check is over 5
+    /// minutes old, or failed. Without CheckAlive in the config, this is the
+    /// only way a tunnel that died after connecting shows up — and it runs
+    /// only when someone looks.
+    func refreshExitIPIfStale() {
+        guard case .connected = state, !exitIPFetching, let checked = exitIPCheckedAt,
+              exitIPFailed || Date().timeIntervalSince(checked) >= Self.exitIPMaxAge else { return }
+        startExitIPFetch(initialDelayNanos: 0, keepCurrent: true)
+        onStateChange?()
     }
 
     private func startHealthPolling(initialDelayNanos: UInt64 = 5_000_000_000) {
@@ -740,11 +791,14 @@ class WireproxyManager {
         }
     }
 
-    private func startExitIPFetch(initialDelayNanos: UInt64 = 2_000_000_000) {
+    private func startExitIPFetch(initialDelayNanos: UInt64 = 2_000_000_000, keepCurrent: Bool = false) {
         exitIPTask?.cancel()
-        exitIP = nil
-        exitIPLatencyMs = nil
-        exitLocation = nil
+        if !keepCurrent {
+            exitIP = nil
+            exitIPLatencyMs = nil
+            exitLocation = nil
+            exitIPFailed = false
+        }
         exitIPFetching = false
         // SNI proxies can't tunnel arbitrary requests.
         guard proxyKind == "socks5" || proxyKind == "http",
@@ -759,12 +813,15 @@ class WireproxyManager {
         if host.isEmpty || host == "0.0.0.0" || host == "::" { host = "127.0.0.1" }
 
         let socks = proxyKind == "socks5"
+        // At connect the first handshake may still be under way, so retry
+        // while the tunnel warms up; a re-check of a running tunnel needs
+        // only one retry, so a dead one is reported sooner.
+        let attempts = keepCurrent ? 2 : 3
         exitIPFetching = true
         exitIPTask = Task { [weak self] in
-            // First handshake needs a moment; retry while the tunnel warms up.
             try? await Task.sleep(nanoseconds: initialDelayNanos)
-            for attempt in 0..<3 {
-                if attempt > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+            for attempt in 0..<attempts {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: keepCurrent ? 3_000_000_000 : 5_000_000_000) }
                 guard let self, !Task.isCancelled else { return }
                 guard case .connected = self.state else { return }
                 if let result = await Self.fetchExitIP(host: host, port: port, socks: socks) {
@@ -772,22 +829,31 @@ class WireproxyManager {
                     self.exitIP = result.ip
                     self.exitIPLatencyMs = result.latencyMs
                     self.exitLocation = result.location
+                    self.exitIPFailed = false
                     self.exitIPFetching = false
+                    self.exitIPCheckedAt = Date()
                     self.onStateChange?()
                     return
                 }
             }
-            // All attempts failed — stop advertising a check in progress.
-            guard let self, !Task.isCancelled else { return }
+            // All attempts failed: what was shown is no longer confirmed.
+            guard let self, !Task.isCancelled, case .connected = self.state else { return }
+            self.exitIP = nil
+            self.exitIPLatencyMs = nil
+            self.exitLocation = nil
+            self.exitIPFailed = true
             self.exitIPFetching = false
+            self.exitIPCheckedAt = Date()
             self.onStateChange?()
         }
     }
 
-    private func startDirectIPFetch() {
+    private func startDirectIPFetch(keepCurrent: Bool = false) {
         directIPTask?.cancel()
-        directIP = nil
-        directLocation = nil
+        if !keepCurrent {
+            directIP = nil
+            directLocation = nil
+        }
         directIPFetching = false
         guard case .connected = state else { return }
         // Only worth showing next to an exit IP to compare against.
@@ -809,6 +875,8 @@ class WireproxyManager {
                 }
             }
             guard let self, !Task.isCancelled else { return }
+            self.directIP = nil
+            self.directLocation = nil
             self.directIPFetching = false
             self.onStateChange?()
         }
@@ -993,33 +1061,11 @@ class WireproxyManager {
         return Darwin.bind(sock, info.pointee.ai_addr, info.pointee.ai_addrlen) != 0
     }
 
+    /// Every BindAddress in the config, with its section.
     private func parseProxyAddresses(from url: URL) -> [(section: String, address: String)] {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        var addresses: [(section: String, address: String)] = []
-        var currentSection = ""
-        for rawLine in content.components(separatedBy: .newlines) {
-            var line = rawLine
-            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                line = String(line[..<comment])
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                currentSection = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)
-                    .lowercased()
-            } else if let eq = line.firstIndex(of: "=") {
-                let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
-                if key == "bindaddress" {
-                    let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                    if !value.isEmpty {
-                        addresses.append((currentSection, value))
-                    }
-                }
-            }
-        }
-        return addresses
+        (INIFile(contentsOf: url)?.entries ?? [])
+            .filter { $0.key == "bindaddress" && !$0.value.isEmpty }
+            .map { ($0.section, $0.value) }
     }
 }
 

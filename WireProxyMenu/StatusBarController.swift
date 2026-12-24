@@ -3,21 +3,6 @@ import Darwin
 import Network
 import UniformTypeIdentifiers
 
-/// What the menu shows about a config's tunnel, read from its WireGuard file
-/// (the referenced original for a companion) when it connects.
-private struct TunnelConfigInfo {
-    var server: String?      // the first peer's endpoint host
-    var serverKeyHex: String? // that peer's public key, to find its live endpoint
-    var extraPeers = 0
-    var checkAlive = false   // wireproxy reads CheckAlive from this file too
-    var dns: [String] = []   // empty: wireproxy resolves with the Mac's own DNS
-    var isCompanion = false
-    /// Proxy BindAddresses reachable from other devices (from the running
-    /// config's proxy sections), and whether any of them lacks a password.
-    var exposedAddresses: [String] = []
-    var exposedWithoutPassword = false
-}
-
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
@@ -65,9 +50,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var sawInitialPath = false
     private var probeSettleTask: Task<Void, Never>?
 
-    // Menu bar icon: loaded once; state changes only flip its dimming. A copy
-    // briefly swaps in a checkmark — the menu has closed by then, so the menu
-    // bar is the one place feedback is still visible.
+    // Menu bar icon: loaded once; dimmed while off, with an orange dot while
+    // the tunnel needs attention. Copying and Check Connection briefly swap
+    // in a symbol — the menu has closed by then, so the menu bar is the one
+    // place feedback is still visible.
     private let menuBarImage: NSImage? = {
         let image = NSImage(named: "menubar")
         image?.isTemplate = true
@@ -75,8 +61,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return image
     }()
     private let copiedImage = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
-    private var iconConnected = false
-    private var copiedFeedbackTask: Task<Void, Never>?
+    private let checkingImage = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Checking connection")
+    private let checkPassedImage = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Connection OK")
+    private enum IconState { case off, ok, warning }
+    private var iconState = IconState.off
+    private let warningDot = WarningDotView()
+    private var iconOverride: NSImage?
+    private var iconOverrideTask: Task<Void, Never>?
+    private var awaitingCheckResult = false
 
     // Created once rather than on every 1s menu tick. Values use fixed-width
     // digits so their text doesn't shift as numbers change.
@@ -127,8 +119,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu = NSMenu()
         super.init()
         setupMenu()
-        statusItem.button?.image = menuBarImage
-        statusItem.button?.appearsDisabled = true
+        if let button = statusItem.button {
+            button.addSubview(warningDot)
+            // At the icon's lower right corner (the icon is 22 pt square).
+            NSLayoutConstraint.activate([
+                warningDot.widthAnchor.constraint(equalToConstant: 7),
+                warningDot.heightAnchor.constraint(equalToConstant: 7),
+                warningDot.centerXAnchor.constraint(equalTo: button.centerXAnchor, constant: 8),
+                warningDot.centerYAnchor.constraint(equalTo: button.centerYAnchor, constant: 7),
+            ])
+        }
+        renderIcon()
         updateUI()
 
         manager.onStateChange    = { [weak self] in self?.updateUI() }
@@ -268,6 +269,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menuTicks = 0
         manager.refreshTunnelStats()
         manager.sampleResourceUsage()
+        manager.refreshExitIPIfStale()
         refreshSlowProbes()
         updateUI()
         // Defensive: an unbalanced menuWillOpen must not orphan a repeating
@@ -364,7 +366,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Profiles
 
-    private func savedProfiles() -> [String] {
+    func savedProfiles() -> [String] {
         UserDefaults.standard.stringArray(forKey: "configProfiles") ?? []
     }
 
@@ -540,8 +542,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         updateUI()
     }
 
+    /// The menu closes when this is chosen, so the menu bar shows the
+    /// check: ↻ until the exit IP check is back, then ✓, or the warning dot.
     @objc private func checkConnection() {
+        iconOverrideTask?.cancel()
+        iconOverrideTask = nil
+        iconOverride = checkingImage
+        awaitingCheckResult = true
+        renderIcon()
         manager.refreshProbes()
+        finishConnectionCheckIfDone()
+    }
+
+    /// Called from updateUI, which every probe result passes through.
+    private func finishConnectionCheckIfDone() {
+        guard awaitingCheckResult, !manager.exitIPFetching else { return }
+        awaitingCheckResult = false
+        var passed = false
+        if case .connected = manager.state {
+            // SNI-only configs have no exit IP to fetch; CheckAlive is their only evidence.
+            passed = connectionProblem == nil && (manager.exitIP != nil || manager.tunnelHealthy == true)
+        }
+        if passed {
+            flashIcon(checkPassedImage)
+        } else {
+            iconOverride = nil
+            renderIcon()
+        }
     }
 
     @objc private func revealConfigInFinder() {
@@ -559,7 +586,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func copyExitIP() {
-        guard let ip = manager.exitIP else { return }
+        guard let ip = manager.exitIP else {
+            // The row reads "Couldn't reach · ⌘R to retry": clicking it retries.
+            if manager.exitIPFailed { checkConnection() }
+            return
+        }
         copyToPasteboard(ip)
     }
 
@@ -582,15 +613,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// Choosing an item closes the menu, so a "Copied!" row would go unseen;
     /// the menu bar icon turns into a checkmark for a moment instead.
     private func showCopiedFeedback() {
-        copiedFeedbackTask?.cancel()
-        statusItem.button?.image = copiedImage
-        statusItem.button?.appearsDisabled = false
-        copiedFeedbackTask = Task { @MainActor [weak self] in
+        awaitingCheckResult = false
+        flashIcon(copiedImage)
+    }
+
+    /// A symbol in place of the menu bar icon for a second.
+    private func flashIcon(_ image: NSImage?) {
+        iconOverrideTask?.cancel()
+        iconOverride = image
+        renderIcon()
+        iconOverrideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard let self, !Task.isCancelled else { return }
-            self.copiedFeedbackTask = nil
-            self.statusItem.button?.image = self.menuBarImage
-            self.statusItem.button?.appearsDisabled = !self.iconConnected
+            self.iconOverrideTask = nil
+            self.iconOverride = nil
+            self.renderIcon()
         }
     }
 
@@ -697,6 +734,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var connectionProblem: String? {
         if manager.tunnelHealthy == false { return "tunnel down" }
         if manager.handshakeMissing { return "no handshake" }
+        if manager.exitIPFailed { return "no traffic through tunnel" }
         return nil
     }
 
@@ -721,10 +759,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 setHeaderStatus("Connected — tunnel down", tone: .warning)
             } else if manager.handshakeMissing {
                 setHeaderStatus("No handshake — check endpoint", tone: .warning)
+            } else if manager.exitIPFailed {
+                setHeaderStatus("Connected — no traffic through tunnel", tone: .warning)
             } else {
                 setHeaderStatus("Connected · " + (connectedSince.map { elapsedString(from: $0) } ?? ""), tone: .good)
             }
-            updateIcon(connected: connectionProblem == nil)
+            setIconState(connectionProblem == nil ? .ok : .warning)
             updateConnectionRows()
             setTickingInfo(versionItem, versionLine())
 
@@ -735,7 +775,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             setHeaderStatus(remaining > 0
                             ? "Reconnecting in \(remaining)s (attempt \(attempt))"
                             : "Reconnecting… (attempt \(attempt))", tone: .warning)
-            updateIcon(connected: false)
+            setIconState(.warning)
             (connectionSection + tunnelSection).forEach { setVisible($0, false) }
             setTickingInfo(versionItem, wireproxyVersionText)
 
@@ -744,7 +784,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             // A config switch passes through here while the old process exits.
             setHeaderStatus(manager.pendingRestart ? "Restarting…"
                             : manager.configURL == nil ? "No config — open one below" : "Disconnected", tone: .idle)
-            updateIcon(connected: false)
+            setIconState(.off)
             (connectionSection + tunnelSection).forEach { setVisible($0, false) }
             setTickingInfo(versionItem, wireproxyVersionText)
         }
@@ -761,6 +801,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             header.toggle.isEnabled = manager.configURL != nil && !manager.pendingRestart
         }
         updateTooltip()
+        finishConnectionCheckIfDone()
     }
 
     /// The Connection and Tunnel sections, while connected. Rows whose data
@@ -780,9 +821,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         // Latency is the full request round trip through the proxy and tunnel.
         if let ip = manager.exitIP {
-            setInfo(exitIPItem, "Exit IP", ip + (manager.exitIPLatencyMs.map { " · \($0) ms" } ?? ""))
+            let latency = manager.exitIPLatencyMs.map { " · \($0) ms" } ?? ""
+            setInfo(exitIPItem, "Exit IP", ip + (manager.exitIPFetching ? " · checking…" : latency))
+            setTip(exitIPItem, nil)
         } else if manager.exitIPFetching {
             setInfo(exitIPItem, "Exit IP", "checking…", color: .secondaryLabelColor)
+            setTip(exitIPItem, nil)
+        } else if manager.exitIPFailed {
+            setInfo(exitIPItem, "Exit IP", "Couldn't reach · ⌘R to retry", color: .systemOrange)
+            setTip(exitIPItem, "Neither ipinfo.io nor ipify answered through the proxy, so traffic most likely "
+                + "isn't getting through the tunnel. Click to check again.")
         } else {
             setVisible(exitIPItem, false)
         }
@@ -793,7 +841,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // Stated, not alarmed — an endpoint on your own network legitimately
         // shares your public IP.
         if let ip = manager.directIP {
-            setInfo(directIPItem, "Direct IP", ip + (manager.exitIP == ip ? " · same as exit IP" : ""))
+            let note = manager.directIPFetching ? " · checking…" : manager.exitIP == ip ? " · same as exit IP" : ""
+            setInfo(directIPItem, "Direct IP", ip + note)
         } else if manager.directIPFetching {
             setInfo(directIPItem, "Direct IP", "checking…", color: .secondaryLabelColor)
         } else {
@@ -952,13 +1001,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func updateIcon(connected: Bool) {
-        guard connected != iconConnected else { return }
-        iconConnected = connected
-        // A showing copy checkmark stays undimmed; its restore applies this.
-        if copiedFeedbackTask == nil {
-            statusItem.button?.appearsDisabled = !connected
-        }
+    private func setIconState(_ state: IconState) {
+        guard state != iconState else { return }
+        iconState = state
+        renderIcon()
+    }
+
+    /// Dimmed while off, an orange dot while connected but failing or
+    /// reconnecting, and full strength while a feedback symbol shows.
+    private func renderIcon() {
+        guard let button = statusItem.button else { return }
+        let image = iconOverride ?? menuBarImage
+        if button.image !== image { button.image = image }
+        let dimmed = iconOverride == nil && iconState == .off
+        if button.appearsDisabled != dimmed { button.appearsDisabled = dimmed }
+        let dotted = iconOverride == nil && iconState == .warning
+        if warningDot.isHidden == dotted { warningDot.isHidden = !dotted }
     }
 
     /// Hover text and VoiceOver label for the menu bar icon, which otherwise
@@ -1119,7 +1177,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Helpers
 
-    private func activate() {
+    func activate() {
         if #available(macOS 14.0, *) {
             NSApp.activate()
         } else {
@@ -1142,50 +1200,52 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         whenMenuClosed { [weak self] in self?.presentPortConflictAlert(address) }
     }
 
+    /// Names what holds the port before offering to quit it: the old alert
+    /// guessed "likely a wireproxy" and killed whatever was listening.
     private func presentPortConflictAlert(_ address: String) {
+        let port = WireproxyManager.port(of: address)
+        let listeners = port.map(WireproxyManager.portListeners) ?? []
+        let portText = port.map(String.init) ?? address
+
         let alert = NSAlert()
-        alert.messageText = "Port Already in Use"
-        alert.informativeText = "\(address) is occupied by another process — likely a wireproxy that didn't shut down cleanly."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Kill & Retry")
+        if listeners.isEmpty {
+            alert.messageText = "Port \(portText) Is in Use"
+            alert.informativeText = "Something is listening on \(address), the proxy's port, but WireProxyMenu can't "
+                + "tell what (it may belong to another user or to macOS). Free the port, or change BindAddress "
+                + "in your config."
+            alert.addButton(withTitle: "Retry")
+        } else if listeners.allSatisfy(\.isLeftoverWireproxy) {
+            alert.messageText = "Port \(portText) Is Used by an Old wireproxy"
+            alert.informativeText = "A wireproxy left over from an earlier run of WireProxyMenu is listening on "
+                + "\(address), the proxy's port."
+            alert.addButton(withTitle: "Quit It & Retry")
+        } else {
+            var names: [String] = []
+            for listener in listeners where !names.contains(listener.name) { names.append(listener.name) }
+            let who = names.joined(separator: " and ")
+            alert.messageText = "Port \(portText) Is Used by \(who)"
+            alert.informativeText = "\(who) \(names.count == 1 ? "is" : "are") listening on \(address), the proxy's "
+                + "port. Quit \(names.count == 1 ? "it" : "them"), or change BindAddress in your config."
+            alert.addButton(withTitle: names.count == 1 ? "Quit \(who) & Retry" : "Quit Them & Retry")
+        }
         alert.addButton(withTitle: "Cancel")
         activate()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        guard let lastColon = address.lastIndex(of: ":"),
-              let port = UInt16(address[address.index(after: lastColon)...]) else {
+        guard !listeners.isEmpty else {
             manager.start()
             return
         }
-
-        // Kill only the process(es) listening on the conflicting port,
-        // asynchronously so the main thread never blocks on lsof.
-        let lsof = Process()
-        lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        lsof.arguments = ["-ti", "tcp:\(port)", "-sTCP:LISTEN"]
-        let pipe = Pipe()
-        lsof.standardOutput = pipe
-        lsof.terminationHandler = { [weak self] _ in
-            let output = String(
-                data: pipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            for pid in output.split(whereSeparator: \.isNewline).compactMap({ pid_t($0) }) {
-                Darwin.kill(pid, SIGTERM)
-            }
-            // Brief pause for the port to be released, then retry
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                self?.manager.start()
-            }
-        }
-        guard (try? lsof.run()) != nil else {
-            manager.start()
-            return
+        for listener in listeners { Darwin.kill(listener.pid, SIGTERM) }
+        // A moment for the port to be released, then retry.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self?.manager.start()
         }
     }
 
-    private func showAlert(_ title: String, _ message: String) {
+    func showAlert(_ title: String, _ message: String) {
         whenMenuClosed { [weak self] in
             let alert = NSAlert()
             alert.messageText = title
@@ -1196,599 +1256,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             alert.runModal()
         }
     }
+}
 
-    private enum ConfigIssue {
-        case fatal(String)                 // structurally broken; user must fix
-        case missingProxy                  // no proxy section at all
-        case missingBindAddress(String)    // proxy section exists but has no BindAddress
+/// The orange dot on the menu bar icon while the tunnel needs attention.
+/// Colored in updateLayer, which runs again when the menu bar's appearance
+/// changes, so the orange matches light and dark menu bars.
+final class WarningDotView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        isHidden = true
+        translatesAutoresizingMaskIntoConstraints = false
     }
 
-    /// Validate the config, offering to fix a missing/incomplete proxy
-    /// section. Returns the config URL to actually use — the original when
-    /// fixed in place, a companion when the user keeps the file untouched —
-    /// or nil when unusable.
-    private func resolveValidConfig(at url: URL) -> URL? {
-        switch configIssue(at: url) {
-        case nil:
-            return url
-        case .fatal(let message):
-            showAlert("Invalid Config", "\(url.lastPathComponent): \(message)")
-            return nil
-        case .missingProxy:
-            guard let fixed = offerProxyFix(at: url, existingSection: nil) else { return nil }
-            return resolveValidConfig(at: fixed)
-        case .missingBindAddress(let section):
-            guard let fixed = offerProxyFix(at: url, existingSection: section) else { return nil }
-            return resolveValidConfig(at: fixed)
-        }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.systemOrange.cgColor
+        layer?.cornerRadius = bounds.width / 2
     }
 
-    /// Returns the config URL to use after the fix, or nil if cancelled.
-    private func offerProxyFix(at url: URL, existingSection: String?) -> URL? {
-        // Never offer a companion for a file the app already manages.
-        let offerCompanion = !isCompanion(url)
-
-        let alert = NSAlert()
-        if let existingSection {
-            alert.messageText = "Proxy Section Incomplete"
-            alert.informativeText = "The [\(existingSection.capitalized)] section in \(url.lastPathComponent) has no BindAddress, which wireproxy requires. WireProxyMenu can add one so apps can connect through 127.0.0.1 on the port below."
-        } else {
-            alert.messageText = "No Proxy Section"
-            alert.informativeText = "\(url.lastPathComponent) is a plain WireGuard config with no proxy section. WireProxyMenu can add a SOCKS5 proxy so apps can connect through 127.0.0.1 on the port below."
-        }
-        if offerCompanion {
-            alert.informativeText += "\n\n“Add to This File” writes it into the config — the file will then no longer import into standard WireGuard apps. “Keep File Untouched” stores the proxy settings in a small companion file managed by this app."
-        }
-        alert.alertStyle = .informational
-
-        // A ULA IPv6 address means the tunnel's v6 can't reach the internet,
-        // so offer the [Resolve] section alongside the proxy fix — it lands
-        // in whichever file the user picks below.
-        let ulaDetected = interfaceULAv6Address(at: url) != nil
-        if ulaDetected {
-            alert.informativeText += "\n\nAlso, this tunnel's IPv6 address is private — the IPv6 equivalent of 192.168.x.x — so it can't reach the internet. If an app later asks the proxy to look up website names, some sites won't load. Leaving “Prefer IPv4” checked avoids that."
-        }
-
-        let portField = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        // Suggest 1080 only if it's actually free right now.
-        portField.stringValue = String(manager.availablePort(preferring: 1080))
-        portField.placeholderString = "Port (1–65535)"
-
-        var preferIPv4Box: NSButton?
-        if ulaDetected {
-            let box = NSButton(
-                checkboxWithTitle: "Prefer IPv4 when looking up website names (recommended)",
-                target: nil, action: nil
-            )
-            box.state = .on
-            // Let the control measure its own label; a fixed width clips it.
-            box.sizeToFit()
-
-            let gap: CGFloat = 8
-            box.setFrameOrigin(NSPoint(x: 0, y: 0))
-            portField.setFrameOrigin(NSPoint(x: 0, y: box.frame.height + gap))
-
-            let container = NSView(frame: NSRect(
-                x: 0, y: 0,
-                width: max(portField.frame.width, box.frame.width),
-                height: box.frame.height + gap + portField.frame.height
-            ))
-            container.addSubview(portField)
-            container.addSubview(box)
-            alert.accessoryView = container
-            preferIPv4Box = box
-        } else {
-            alert.accessoryView = portField
-        }
-
-        // First button added is the default (rightmost, Return-activated), so
-        // the option that leaves the user's config alone goes first.
-        if offerCompanion {
-            alert.addButton(withTitle: "Keep File Untouched")
-        }
-        alert.addButton(withTitle: "Add to This File")
-        alert.addButton(withTitle: "Cancel")
-        activate()
-        alert.window.initialFirstResponder = portField
-        let response = alert.runModal()
-
-        let useCompanion = offerCompanion && response == .alertFirstButtonReturn
-        let addInPlace = offerCompanion
-            ? response == .alertSecondButtonReturn
-            : response == .alertFirstButtonReturn
-        guard addInPlace || useCompanion else { return nil }
-
-        guard let port = UInt16(portField.stringValue.trimmingCharacters(in: .whitespaces)), port > 0 else {
-            showAlert("Invalid Port", "“\(portField.stringValue)” isn't a port number. Use a number from 1 to 65535.")
-            return nil
-        }
-
-        let preferIPv4 = preferIPv4Box?.state == .on
-
-        if useCompanion {
-            return createCompanion(for: url, port: port, preferIPv4: preferIPv4)
-        }
-
-        let bindLine = "BindAddress = 127.0.0.1:\(port)"
-        let resolve = preferIPv4 ? Self.resolveBlock : ""
-        if let existingSection {
-            // Both edits land in one write so a failure can't leave the
-            // BindAddress written but the [Resolve] section missing.
-            guard var updated = insertingLine(bindLine, afterSectionHeader: existingSection, in: url) else {
-                return nil
-            }
-            if !resolve.isEmpty {
-                if !updated.hasSuffix("\n") { updated += "\n" }
-                updated += resolve
-            }
-            return writeConfig(updated, to: url) ? url : nil
-        } else {
-            return appendToConfig("\n[Socks5]\n\(bindLine)\n" + resolve, at: url) ? url : nil
-        }
-    }
-
-    private func appendToConfig(_ block: String, at url: URL) -> Bool {
-        guard var content = try? String(contentsOf: url, encoding: .utf8) else {
-            showAlert("Couldn't Read Config", "\(url.lastPathComponent) could not be read.")
-            return false
-        }
-        if !content.hasSuffix("\n") { content += "\n" }
-        content += block
-        return writeConfig(content, to: url)
-    }
-
-    /// The file's contents with `line` inserted after the section header, or
-    /// nil if that section isn't present. Deliberately doesn't write, so a
-    /// caller making several edits can commit them in one atomic write.
-    private func insertingLine(_ line: String, afterSectionHeader section: String, in url: URL) -> String? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
-            showAlert("Couldn't Read Config", "\(url.lastPathComponent) could not be read.")
-            return nil
-        }
-        var lines = content.components(separatedBy: "\n")
-        for (index, rawLine) in lines.enumerated() {
-            var stripped = rawLine
-            if let comment = stripped.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                stripped = String(stripped[..<comment])
-            }
-            stripped = stripped.trimmingCharacters(in: .whitespaces).lowercased()
-            if stripped == "[\(section)]" {
-                lines.insert(line, at: index + 1)
-                return lines.joined(separator: "\n")
-            }
-        }
-        showAlert("Section Not Found", "Could not find the [\(section.capitalized)] section in \(url.lastPathComponent).")
-        return nil
-    }
-
-    private func writeConfig(_ content: String, to url: URL) -> Bool {
-        // Atomic writes replace the file, so re-apply its permissions.
-        let perms = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
-        do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            if let perms {
-                try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path)
-            }
-            return true
-        } catch {
-            showAlert("Couldn't Update Config", "\(url.lastPathComponent): \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    // MARK: - Companion configs
-    //
-    // A companion is a small app-managed wireproxy config that references
-    // the user's untouched WireGuard config via wireproxy's WGConfig
-    // include, and adds the proxy section. Companions contain no secrets.
-    // Invariant: a companion exists only while a profile points at it.
-
-    /// wireproxy reads [Resolve] only from the file passed to -c, never from
-    /// a WGConfig-referenced file.
-    private static let resolveBlock = """
-
-    # Prefer IPv4 when wireproxy resolves hostnames itself (SOCKS5 remote DNS).
-    # This tunnel's IPv6 is a private ULA with no route to the internet.
-    [Resolve]
-    ResolveStrategy = ipv4
-
-    """
-
-    /// The tunnel's own IPv6 address when it's a ULA (fc00::/7) — private and
-    /// unroutable, so AAAA answers picked by wireproxy's default "auto"
-    /// resolve strategy can never be reached. nil when there is no such
-    /// address. Returned rather than a Bool so dialogs can show it.
-    private func interfaceULAv6Address(at url: URL) -> String? {
-        let wgURL = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
-        guard let content = try? String(contentsOf: wgURL, encoding: .utf8) else { return nil }
-
-        var currentSection = ""
-        for rawLine in content.components(separatedBy: .newlines) {
-            var line = rawLine
-            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                line = String(line[..<comment])
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                currentSection = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)
-                    .lowercased()
-                continue
-            }
-            guard currentSection == "interface", let eq = line.firstIndex(of: "=") else { continue }
-            guard String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased() == "address" else { continue }
-
-            for part in String(line[line.index(after: eq)...]).split(separator: ",") {
-                let addr = part.split(separator: "/").first.map(String.init)?
-                    .trimmingCharacters(in: .whitespaces) ?? ""
-                var v6 = in6_addr()
-                guard inet_pton(AF_INET6, addr, &v6) == 1 else { continue }
-                let firstByte = withUnsafeBytes(of: &v6) { $0[0] }
-                if firstByte & 0xFE == 0xFC { return addr }
-            }
-        }
-        return nil
-    }
-
-    private func hasResolveSection(at url: URL) -> Bool {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        return sectionKeys(of: content)["resolve"] != nil
-    }
-
-    private var companionDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("WireProxyMenu", isDirectory: true)
-    }
-
-    private func isCompanion(_ url: URL) -> Bool {
-        url.standardizedFileURL.path.hasPrefix(companionDirectory.standardizedFileURL.path + "/")
-    }
-
-    /// The root-level WGConfig value, resolved the way wireproxy resolves it
-    /// (a bare filename is relative to the config's own directory).
-    private func referencedConfigPath(of url: URL) -> String? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        for rawLine in content.components(separatedBy: .newlines) {
-            var line = rawLine
-            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                line = String(line[..<comment])
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            if line.hasPrefix("[") { return nil }  // sections begin; root keys are over
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
-            if key == "wgconfig" {
-                var value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                if !value.contains("/") {
-                    value = url.deletingLastPathComponent().appendingPathComponent(value).path
-                }
-                return value
-            }
-        }
-        return nil
-    }
-
-    /// Companion path for an original config: named after it, reused when it
-    /// already references the same original, uniqued otherwise.
-    private func companionURL(for original: URL) -> URL {
-        let base = original.deletingPathExtension().lastPathComponent
-        let ext = original.pathExtension.isEmpty ? "conf" : original.pathExtension
-        var candidate = companionDirectory.appendingPathComponent("\(base).\(ext)")
-        var index = 2
-        while FileManager.default.fileExists(atPath: candidate.path),
-              referencedConfigPath(of: candidate) != original.path {
-            candidate = companionDirectory.appendingPathComponent("\(base)-\(index).\(ext)")
-            index += 1
-        }
-        return candidate
-    }
-
-    private func createCompanion(for original: URL, port: UInt16, preferIPv4: Bool) -> URL? {
-        do {
-            try FileManager.default.createDirectory(at: companionDirectory, withIntermediateDirectories: true)
-            let companion = companionURL(for: original)
-
-            var content = "WGConfig = \(original.path)\n\n[Socks5]\nBindAddress = 127.0.0.1:\(port)\n"
-            if preferIPv4 { content += Self.resolveBlock }
-
-            // Regenerating must not silently discard sections a user added by
-            // hand to an existing companion.
-            var generated: Set<String> = ["socks5", "http", "sni"]
-            if preferIPv4 { generated.insert("resolve") }
-            content += preservedSections(from: companion, excluding: generated)
-
-            try content.write(to: companion, atomically: true, encoding: .utf8)
-            return companion
-        } catch {
-            showAlert("Couldn't Create Companion File", error.localizedDescription)
-            return nil
-        }
-    }
-
-    /// Section blocks (with their comments) from an existing companion that
-    /// this app doesn't generate itself — e.g. a hand-added [Resolve].
-    private func preservedSections(from url: URL, excluding excluded: Set<String>) -> String {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-
-        var kept: [String] = []
-        var pending: [String] = []   // comments/blanks that may precede a kept header
-        var keeping = false
-
-        for rawLine in content.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
-                let name = String(trimmed.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)
-                    .lowercased()
-                keeping = !excluded.contains(name)
-                if keeping {
-                    kept.append(contentsOf: pending)
-                    kept.append(rawLine)
-                }
-                pending = []
-            } else if keeping {
-                kept.append(rawLine)
-            } else if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
-                pending.append(rawLine)
-            }
-        }
-
-        let text = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? "" : "\n" + text + "\n"
-    }
-
-    private func deleteCompanionIfOwned(_ path: String) {
-        let url = URL(fileURLWithPath: path)
-        if isCompanion(url) {
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-
-    /// Delete any companion no profile points at — makes accumulation
-    /// structurally impossible regardless of how a reference was lost.
-    private func sweepOrphanedCompanions() {
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: companionDirectory, includingPropertiesForKeys: nil) else { return }
-        let referenced = Set(savedProfiles().map { URL(fileURLWithPath: $0).standardizedFileURL.path })
-        for file in files where !referenced.contains(file.standardizedFileURL.path) {
-            try? FileManager.default.removeItem(at: file)
-        }
-    }
-
-    /// A tunnel whose only IPv6 is a ULA can't reach v6 hosts, but wireproxy's
-    /// default resolve strategy still prefers AAAA answers — every dual-stack
-    /// site then fails under proxy-side DNS. Offer the [Resolve] fix, writing
-    /// only to the file wireproxy actually reads.
-    private func warnIfIPv6Unroutable(_ runURL: URL) {
-        guard let ulaAddress = interfaceULAv6Address(at: runURL),
-              !hasResolveSection(at: runURL) else { return }
-
-        let ignoredKey = "resolveWarningIgnored"
-        let ignored = UserDefaults.standard.stringArray(forKey: ignoredKey) ?? []
-        guard !ignored.contains(runURL.path) else { return }
-
-        let alert = NSAlert()
-        alert.messageText = "Some Websites May Not Load Through This Tunnel"
-        var info = "This tunnel's IPv6 address (\(ulaAddress)) is private — the IPv6 equivalent of 192.168.x.x — so it can't reach the internet.\n\n"
-            + "When an app asks the proxy to look up website names itself (SOCKS5 remote DNS, such as Firefox's “Proxy DNS requests”), wireproxy may return an IPv6 address that goes nowhere and the site won't load. Sites without IPv6 keep working, which makes the failures look random.\n\n"
-            + "Adding a [Resolve] section tells wireproxy to prefer IPv4. IPv6-only sites are still tried as a fallback."
-        if isCompanion(runURL) {
-            info += "\n\nThe section is written to WireProxyMenu's companion file — your WireGuard config is not modified."
-        } else {
-            info += "\n\nThe section is added to \(runURL.lastPathComponent), the config this profile runs."
-        }
-        alert.informativeText = info
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Add [Resolve] Section")
-        alert.addButton(withTitle: "Ignore")
-        activate()
-
-        guard alert.runModal() == .alertFirstButtonReturn else {
-            UserDefaults.standard.set(ignored + [runURL.path], forKey: ignoredKey)
-            return
-        }
-        _ = appendToConfig(Self.resolveBlock, at: runURL)
-    }
-
-    /// Configs contain WireGuard private keys; offer to lock down files that
-    /// other users on the machine can read. "Ignore" is remembered per path.
-    /// Returns true when a dialog was presented, so callers can avoid
-    /// stacking a second modal on the same config load.
-    @discardableResult
-    private func warnIfConfigPermissive(_ url: URL) -> Bool {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let perms = attrs[.posixPermissions] as? NSNumber else { return false }
-        let mode = perms.uint16Value
-        guard mode & 0o077 != 0 else { return false }  // group/other already have no access
-
-        let ignoredKey = "permissionWarningIgnored"
-        let ignored = UserDefaults.standard.stringArray(forKey: ignoredKey) ?? []
-        guard !ignored.contains(url.path) else { return false }
-
-        let alert = NSAlert()
-        alert.messageText = "Config Readable by Other Users"
-        alert.informativeText = "\(url.lastPathComponent) contains your WireGuard private key, but its permissions (\(String(format: "%o", mode))) allow other users on this Mac to read it. Restrict it to your user only?"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Fix Permissions")
-        alert.addButton(withTitle: "Ignore")
-        activate()
-
-        guard alert.runModal() == .alertFirstButtonReturn else {
-            UserDefaults.standard.set(ignored + [url.path], forKey: ignoredKey)
-            return true
-        }
-
-        do {
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: url.path
-            )
-        } catch {
-            showAlert("Couldn't Change Permissions", error.localizedDescription)
-        }
-        return true
-    }
-
-    private func configIssue(at url: URL) -> ConfigIssue? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
-            return .fatal("Could not read file.")
-        }
-        let keysBySection = sectionKeys(of: content)
-
-        // A companion config points at the real WireGuard config via
-        // wireproxy's WGConfig include — [Interface]/[Peer] live there.
-        var wgKeys = keysBySection
-        if let refPath = referencedConfigPath(of: url) {
-            guard let refContent = try? String(contentsOf: URL(fileURLWithPath: refPath), encoding: .utf8) else {
-                return .fatal("Referenced WireGuard config not found:\n\(refPath)")
-            }
-            wgKeys = sectionKeys(of: refContent)
-        }
-
-        guard let interface = wgKeys["interface"] else { return .fatal("Missing [Interface] section.") }
-        guard interface.contains("privatekey") else { return .fatal("Missing PrivateKey in [Interface].") }
-        guard let peer = wgKeys["peer"] else { return .fatal("Missing [Peer] section.") }
-        guard peer.contains("endpoint") else { return .fatal("Missing Endpoint in [Peer].") }
-
-        // Proxy sections are always read from the outer file.
-        let proxySections = ["socks5", "http", "sni"].filter { keysBySection[$0] != nil }
-        if proxySections.isEmpty {
-            return .missingProxy
-        }
-        if !proxySections.contains(where: { keysBySection[$0]?.contains("bindaddress") == true }) {
-            return .missingBindAddress(proxySections[0])
-        }
-        return nil
-    }
-
-    /// What the menu shows about a config's tunnel, read at each connect.
-    /// Peers, CheckAlive and DNS come from the WireGuard file — the
-    /// referenced original for a companion, where wireproxy reads them —
-    /// and proxy exposure from the running file's proxy sections.
-    private func tunnelConfigInfo(for url: URL) -> TunnelConfigInfo {
-        let wgURL = referencedConfigPath(of: url).map { URL(fileURLWithPath: $0) } ?? url
-        var info = TunnelConfigInfo()
-        info.isCompanion = wgURL != url
-
-        if let content = try? String(contentsOf: wgURL, encoding: .utf8) {
-            var peerBlocks: [Int] = []
-            for entry in Self.iniEntries(content) {
-                switch (entry.section, entry.key) {
-                case ("peer", let key):
-                    if !peerBlocks.contains(entry.block) { peerBlocks.append(entry.block) }
-                    guard entry.block == peerBlocks.first else { continue }
-                    if key == "endpoint", !entry.value.isEmpty {
-                        info.server = Self.endpointHost(entry.value)
-                    } else if key == "publickey" {
-                        // UAPI lists peers by hex key; configs use base64.
-                        info.serverKeyHex = Data(base64Encoded: entry.value)?
-                            .map { String(format: "%02x", $0) }.joined()
-                    }
-                case ("interface", "checkalive"):
-                    info.checkAlive = info.checkAlive || !entry.value.isEmpty
-                case ("interface", "dns"):
-                    // wg-quick also allows search domains here; wireproxy uses addresses.
-                    info.dns += entry.value.split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { Self.isIPAddress($0) }
-                default:
-                    break
-                }
-            }
-            info.extraPeers = max(0, peerBlocks.count - 1)
-        }
-
-        if let content = try? String(contentsOf: url, encoding: .utf8) {
-            var bind: [Int: (section: String, address: String)] = [:]
-            var withPassword: Set<Int> = []
-            for entry in Self.iniEntries(content) where ["socks5", "http", "sni"].contains(entry.section) {
-                if entry.key == "bindaddress", !entry.value.isEmpty {
-                    bind[entry.block] = (entry.section, entry.value)
-                } else if entry.key == "username", !entry.value.isEmpty {
-                    withPassword.insert(entry.block)
-                }
-            }
-            for (block, proxy) in bind.sorted(by: { $0.key < $1.key })
-            where !WireproxyManager.isLoopbackHost(WireproxyManager.host(of: proxy.address)) {
-                info.exposedAddresses.append(proxy.address)
-                // SNI proxies have no authentication to set.
-                if proxy.section != "sni", !withPassword.contains(block) { info.exposedWithoutPassword = true }
-            }
-        }
-        return info
-    }
-
-    /// Key/value lines with their (lowercased) section and which occurrence
-    /// of a section header they fall under, so repeated [Peer] blocks stay
-    /// apart. Comments are dropped.
-    private static func iniEntries(_ content: String) -> [(section: String, block: Int, key: String, value: String)] {
-        var entries: [(section: String, block: Int, key: String, value: String)] = []
-        var section = ""
-        var block = -1
-        for rawLine in content.components(separatedBy: .newlines) {
-            var line = rawLine
-            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                line = String(line[..<comment])
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
-                block += 1
-                continue
-            }
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            entries.append((section, block,
-                            String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased(),
-                            String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)))
-        }
-        return entries
-    }
-
-    private static func isIPAddress(_ text: String) -> Bool {
-        var v4 = in_addr()
-        var v6 = in6_addr()
-        return inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
-    }
-
-    /// "vpn.example.com:51820" → "vpn.example.com"; "[2001:db8::1]:51820" → "2001:db8::1".
-    private static func endpointHost(_ endpoint: String) -> String {
-        if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") {
-            return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close])
-        }
-        if endpoint.filter({ $0 == ":" }).count == 1, let colon = endpoint.firstIndex(of: ":") {
-            return String(endpoint[..<colon])
-        }
-        return endpoint
-    }
-
-    /// Section-aware INI walk so commented-out keys don't count.
-    private func sectionKeys(of content: String) -> [String: Set<String>] {
-        var keysBySection = [String: Set<String>]()
-        var currentSection = ""
-        for rawLine in content.components(separatedBy: .newlines) {
-            var line = rawLine
-            if let comment = line.firstIndex(where: { $0 == "#" || $0 == ";" }) {
-                line = String(line[..<comment])
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                currentSection = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)
-                    .lowercased()
-                if keysBySection[currentSection] == nil {
-                    keysBySection[currentSection] = []
-                }
-            } else if let eq = line.firstIndex(of: "=") {
-                let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
-                keysBySection[currentSection, default: []].insert(key)
-            }
-        }
-        return keysBySection
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.width / 2
     }
 }

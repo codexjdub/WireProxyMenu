@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **A dead tunnel shows up when you look.** Opening the menu re-checks the
+  exit IP if the last check is more than 5 minutes old (or failed). When
+  nothing gets through, the status reads "Connected — no traffic through
+  tunnel" — previously, without `CheckAlive`, a tunnel that died after
+  connecting still showed a green "Connected"
+- **An orange dot on the menu bar icon** while connected but failing, or
+  while reconnecting. Before, a broken tunnel dimmed the icon exactly like
+  being off
+- **Check Connection shows its result in the menu bar**: ↻ while checking,
+  then a checkmark, or the orange dot. The menu closes when you choose it,
+  so the result used to go unseen
+
+### Changed
+- A failed exit IP check now says so ("Couldn't reach · ⌘R to retry";
+  click to retry) instead of hiding the row, which left Direct IP with
+  nothing to compare against
+- Re-checks keep showing the last exit and direct IPs, marked "checking…",
+  instead of blanking them, and give a dead tunnel's verdict sooner
+- **Port conflicts name the app holding the port** ("Port 1080 Is Used by
+  Docker") and offer to quit that app, instead of guessing "likely a
+  wireproxy" and killing whatever was listening. The lookup uses libproc,
+  no longer an `lsof` subprocess
+- Config files are read by one shared parser instead of six, and the
+  config handling moved out of `StatusBarController.swift` into its own file
+
 ## [1.8.0] - 2026-12-07
 
 ### Added
