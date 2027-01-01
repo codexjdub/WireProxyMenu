@@ -6,11 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-01
+
 ### Added
 - **Open at Login** switch in the menu, under Configs, using macOS's login
-  items. It follows
-  changes made in System Settings → Login Items, and opens that page when
-  macOS wants you to approve the item
+  items. It follows changes made in System Settings → Login Items, and
+  opens that page when macOS wants you to approve the item
 
 ### Fixed
 - Connecting no longer freezes the menu while a `BindAddress` host name is
@@ -411,7 +412,8 @@ Initial release.
 - Proxy address display with ⌘C copy
 - Config validation and port conflict detection
 
-[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/codexjdub/WireProxyMenu/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.10.0
 [1.9.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.9.0
 [1.8.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.8.0
 [1.7.0]: https://github.com/codexjdub/WireProxyMenu/releases/tag/v1.7.0
