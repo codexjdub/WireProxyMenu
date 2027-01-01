@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Network
+import ServiceManagement
 import UniformTypeIdentifiers
 
 @MainActor
@@ -34,6 +35,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var configRows: [NSMenuItem] = []   // saved configs, above Open Config…
     private let activeConfigMenu = NSMenu()     // the active config's ▸
     private var versionItem: NSMenuItem!
+    private let openAtLoginRow = SwitchRowView(title: "Open at Login")
     private var isMenuOpen = false
 
     // Connection start (elapsed time is rendered while the menu is open)
@@ -238,6 +240,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(openConfigItem)
         menu.addItem(.separator())
 
+        let openAtLoginItem = NSMenuItem()
+        openAtLoginItem.view = openAtLoginRow
+        openAtLoginRow.toggle.target = self
+        openAtLoginRow.toggle.action = #selector(toggleOpenAtLogin)
+        menu.addItem(openAtLoginItem)
+        menu.addItem(.separator())
+
         let showInFinder = NSMenuItem(title: "Show in Finder", action: #selector(revealConfigInFinder), keyEquivalent: "")
         showInFinder.target = self
         setSymbol(showInFinder, "folder")
@@ -273,6 +282,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         manager.sampleResourceUsage()
         manager.refreshExitIPIfStale()
         refreshSlowProbes()
+        refreshOpenAtLogin()
         updateUI()
         // Defensive: an unbalanced menuWillOpen must not orphan a repeating
         // timer — the run loop would retain it firing forever.
@@ -289,6 +299,39 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         menuUpdateTimer = timer
+    }
+
+    // MARK: - Open at Login
+
+    /// Read from macOS on every menu open, so a change made in System
+    /// Settings → Login Items shows here too. "Needs approval" means the
+    /// item is registered but the user still has to allow it there.
+    private func refreshOpenAtLogin() {
+        let status = SMAppService.mainApp.status
+        openAtLoginRow.toggle.isOn = status == .enabled
+        openAtLoginRow.setTitle(status == .requiresApproval ? "Open at Login · needs approval" : "Open at Login")
+    }
+
+    /// The switch has already flipped; make macOS match it, then show what
+    /// macOS actually did. System Settings and alerts wait for the menu to close.
+    @objc private func toggleOpenAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .requiresApproval {
+                whenMenuClosed { SMAppService.openSystemSettingsLoginItems() }
+            } else if openAtLoginRow.toggle.isOn {
+                try service.register()
+                if service.status == .requiresApproval {
+                    whenMenuClosed { SMAppService.openSystemSettingsLoginItems() }
+                }
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            let message = error.localizedDescription
+            whenMenuClosed { [weak self] in self?.showAlert("Couldn't Change Open at Login", message) }
+        }
+        refreshOpenAtLogin()
     }
 
     /// Checks too heavy for every tick (a process scan) or that rarely

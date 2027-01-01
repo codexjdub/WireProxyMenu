@@ -16,6 +16,7 @@ A native macOS menu bar wrapper for [wireproxy](https://github.com/windtf/wirepr
 - Connect/disconnect wireproxy from the menu bar, with a switch like the system's Wi-Fi menu
 - Auto-connects on launch using the last config, and auto-reconnects if wireproxy exits unexpectedly, including after starting offline
 - Keeps a list of your configs; switch between them in one click
+- Optionally opens at login, from a switch in the menu
 - Shows the proxy address and connection time
 - Shows your exit IP — fetched through the tunnel itself, with latency — next to your direct IP, so traffic leaking outside the tunnel is obvious at a glance
 - Shows where both addresses are: country, city, provider, and UTC offset — and notes when the exit's time zone differs from your Mac's, which sites can use to spot a VPN

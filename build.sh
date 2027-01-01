@@ -28,6 +28,7 @@ swiftc \
   -target arm64-apple-macosx13.0 \
   -framework AppKit \
   -framework UniformTypeIdentifiers \
+  -framework ServiceManagement \
   -swift-version 6 \
   -O \
   -o "$MACOS_DIR/WireProxyMenu" \

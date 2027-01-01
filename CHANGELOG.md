@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Open at Login** switch in the menu, under Configs, using macOS's login
+  items. It follows
+  changes made in System Settings → Login Items, and opens that page when
+  macOS wants you to approve the item
+
+### Fixed
+- Connecting no longer freezes the menu while a `BindAddress` host name is
+  looked up (a slow or unreachable DNS could stall it for seconds). IP
+  addresses and `localhost` are checked as before
+
 ## [1.9.0] - 2026-12-24
 
 ### Added

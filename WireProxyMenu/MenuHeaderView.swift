@@ -66,15 +66,20 @@ final class ConnectionToggle: NSControl {
     override var intrinsicContentSize: NSSize { NSSize(width: 40, height: 24) }
 
     override func draw(_ dirtyRect: NSRect) {
-        let track = NSRect(x: 0, y: (bounds.height - 22) / 2, width: 40, height: 22)
+        // Sized from the width: the header's 40pt switch draws a 40×22 track
+        // with an 18pt knob; a row's smaller switch scales down with it.
+        let trackHeight = (bounds.width * 0.55).rounded()
+        let track = NSRect(x: 0, y: ((bounds.height - trackHeight) / 2).rounded(), width: bounds.width, height: trackHeight)
+        let knobSize = trackHeight - 4
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         if !isEnabled { NSGraphicsContext.current?.cgContext.setAlpha(0.4) }
 
         (isOn ? NSColor.controlAccentColor : Self.offTrack).setFill()
-        NSBezierPath(roundedRect: track, xRadius: 11, yRadius: 11).fill()
+        NSBezierPath(roundedRect: track, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
 
-        let knob = NSRect(x: isOn ? track.maxX - 20 : track.minX + 2, y: track.minY + 2, width: 18, height: 18)
+        let knob = NSRect(x: isOn ? track.maxX - knobSize - 2 : track.minX + 2, y: track.minY + 2,
+                          width: knobSize, height: knobSize)
         let shadow = NSShadow()
         shadow.shadowBlurRadius = 2
         shadow.shadowOffset = NSSize(width: 0, height: -0.5)
@@ -93,7 +98,7 @@ final class ConnectionToggle: NSControl {
         flip()
     }
 
-    private func flip() {
+    func flip() {
         isOn.toggle()
         sendAction(action, to: target)
     }
@@ -102,12 +107,57 @@ final class ConnectionToggle: NSControl {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .checkBox }
     override func accessibilitySubrole() -> NSAccessibility.Subrole? { .switch }
-    override func accessibilityLabel() -> String? { "Connection" }
+    /// What VoiceOver calls the switch.
+    var label = "Connection"
+    override func accessibilityLabel() -> String? { label }
     override func accessibilityValue() -> Any? { NSNumber(value: isOn) }
 
     override func accessibilityPerformPress() -> Bool {
         guard isEnabled else { return false }
         flip()
         return true
+    }
+}
+
+/// A menu row with a label and a small switch, for app settings. A view, like
+/// the header, so the menu stays open and the switch visibly flips. Clicking
+/// anywhere on the row flips it.
+final class SwitchRowView: NSView {
+    let toggle = ConnectionToggle()
+    private let titleField = NSTextField(labelWithString: "")
+
+    /// Where AppKit starts row text when the menu has a state column (the
+    /// checked config row gives it one); measured on macOS 27.
+    static let textInset: CGFloat = 27
+
+    init(title: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 310, height: 24))
+        autoresizingMask = [.width]
+
+        titleField.font = .menuFont(ofSize: 0)
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.frame = NSRect(x: Self.textInset, y: 3, width: frame.width - Self.textInset - 64, height: 17)
+        titleField.autoresizingMask = [.width]
+        addSubview(titleField)
+
+        toggle.label = title
+        toggle.frame = NSRect(x: frame.width - 19 - 32, y: 2, width: 32, height: 20)
+        toggle.autoresizingMask = [.minXMargin]
+        addSubview(toggle)
+        setTitle(title)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func setTitle(_ title: String) {
+        if titleField.stringValue != title { titleField.stringValue = title }
+    }
+
+    // The whole row is the target: mouseDown claimed so the mouse-up comes here.
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        guard toggle.isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        toggle.flip()
     }
 }

@@ -146,6 +146,9 @@ class WireproxyManager {
     private var reconnectTask: Task<Void, Never>?
     private var intentionallyStopped = false
     private(set) var pendingRestart = false
+    /// Bumped by every launch and by stop(): a background BindAddress lookup
+    /// that finishes after either belongs to a superseded launch and is dropped.
+    private var launchGeneration = 0
     private let maxReconnectDelay: TimeInterval = 30
 
     /// Session for localhost polls (/readyz, /metrics): no cache, no
@@ -171,6 +174,7 @@ class WireproxyManager {
     func stop() {
         intentionallyStopped = true
         pendingRestart = false
+        launchGeneration += 1
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAt = nil
@@ -254,9 +258,10 @@ class WireproxyManager {
         return false
     }
 
-    private func launchProcess(attempt: Int = 0) {
+    private func launchProcess(attempt: Int = 0, portsChecked: Bool = false) {
         reconnectAt = nil
         waitingForNetwork = false
+        launchGeneration += 1
         guard let configURL else { return }
 
         guard let binaryURL = Bundle.main.url(forAuxiliaryExecutable: "wireproxy") else {
@@ -269,11 +274,30 @@ class WireproxyManager {
         let config = INIFile(contentsOf: configURL)
         let proxies = config.map(WireproxyConfig.proxies(in:)) ?? []
 
-        if let conflict = proxies.first(where: { isPortInUse($0.address) }) {
-            state = .disconnected
-            onStateChange?()
-            onPortConflict?(conflict.address)
-            return
+        if !portsChecked {
+            let addresses = proxies.map(\.address)
+            // A BindAddress naming a host needs a DNS lookup, which can take
+            // seconds off-network: check those ports in the background, then
+            // continue. IP literals and localhost resolve instantly, as before.
+            if addresses.contains(where: Self.needsLookup) {
+                let generation = launchGeneration
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let conflict = addresses.first(where: Self.isPortInUse)
+                    await MainActor.run {
+                        guard let self, self.launchGeneration == generation else { return }
+                        if let conflict {
+                            self.reportPortConflict(conflict)
+                        } else {
+                            self.launchProcess(attempt: attempt, portsChecked: true)
+                        }
+                    }
+                }
+                return
+            }
+            if let conflict = addresses.first(where: Self.isPortInUse) {
+                reportPortConflict(conflict)
+                return
+            }
         }
 
         // Display the address apps most commonly consume, not file order.
@@ -1150,7 +1174,7 @@ class WireproxyManager {
     func availablePort(preferring preferred: UInt16) -> UInt16 {
         var candidate = preferred
         for _ in 0..<100 {
-            if !isPortInUse("127.0.0.1:\(candidate)") { return candidate }
+            if !Self.isPortInUse("127.0.0.1:\(candidate)") { return candidate }
             guard candidate < UInt16.max else { break }
             candidate += 1
         }
@@ -1185,17 +1209,37 @@ class WireproxyManager {
         return UInt16(bigEndian: addr.sin_port)
     }
 
-    private func isPortInUse(_ address: String) -> Bool {
-        guard let lastColon = address.lastIndex(of: ":") else { return false }
+    private func reportPortConflict(_ address: String) {
+        state = .disconnected
+        onStateChange?()
+        onPortConflict?(address)
+    }
+
+    /// Host and port of a BindAddress, the host as the port check binds it.
+    nonisolated private static func bindTarget(_ address: String) -> (host: String, port: String)? {
+        guard let lastColon = address.lastIndex(of: ":") else { return nil }
         var host = String(address[..<lastColon])
-        let portStr = String(address[address.index(after: lastColon)...])
-        guard UInt16(portStr) != nil else { return false }
+        let port = String(address[address.index(after: lastColon)...])
+        guard UInt16(port) != nil else { return nil }
 
         // IPv6 literals arrive bracketed: [::1]:1080
         if host.hasPrefix("["), host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
         if host.isEmpty || host == "0.0.0.0" { host = "127.0.0.1" }
+        return (host, port)
+    }
+
+    /// Whether checking this BindAddress means a DNS lookup: true for a host
+    /// name, false for IP literals and localhost.
+    nonisolated private static func needsLookup(_ address: String) -> Bool {
+        guard let host = bindTarget(address)?.host, host.lowercased() != "localhost" else { return false }
+        var v4 = in_addr(), v6 = in6_addr()
+        return inet_pton(AF_INET, host, &v4) != 1 && inet_pton(AF_INET6, host, &v6) != 1
+    }
+
+    nonisolated private static func isPortInUse(_ address: String) -> Bool {
+        guard let (host, portStr) = bindTarget(address) else { return false }
 
         // getaddrinfo handles IPv4/IPv6 literals and local hostnames alike.
         var hints = addrinfo()
